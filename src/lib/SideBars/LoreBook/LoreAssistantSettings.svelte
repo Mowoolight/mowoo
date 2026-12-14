@@ -2,11 +2,14 @@
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
     import { loreSettings, recentLore, type LoreOptions, type LoreStatus } from 'src/ts/process/loreAssistant'
     import Check from '../../UI/GUI/CheckInput.svelte'
+    import { defaultWeights, embeddingWeights } from 'src/ts/process/loreEmbedding'
+    import LoreRunDetails from './LoreRunDetails.svelte'
 
     let { chaId }: { chaId: string } = $props()
     let char = $derived(DBState.db.characters[$selectedCharID])
     let last = $derived($recentLore.get(char?.chats?.[char.chatPage]?.id))
-    let options = $derived(DBState.db.loreAssistants?.[chaId] ?? { jev: false, mcp: false, threshold: 0.65 })
+    let options: LoreOptions = $derived(DBState.db.loreAssistants?.[chaId] ?? { jev: false, mcp: false, threshold: 0.65 })
+    let weights = $derived(embeddingWeights(options))
     let status = $state<LoreStatus>()
     let busy = $state(false)
     let key = $state('')
@@ -17,6 +20,12 @@
     function update(change: Partial<LoreOptions>) {
         DBState.db.loreAssistants ??= {}
         DBState.db.loreAssistants[chaId] = { ...options, ...change }
+    }
+
+    function setWeight(index: number, value: number) {
+        const next = [...(options.weights ?? defaultWeights)]
+        next[index] = value
+        update({ weights: next })
     }
 
     async function configure(change: { key?: string, rotate?: boolean } = {}) {
@@ -57,15 +66,42 @@
                     <br/>MCP 검색 {last.searches}회 · 읽기 {last.reads}회
                 {/if}
                 {#if last.warning}<br/>{last.warning}{/if}
+                {#if last.fallback}<br/>{last.fallback} · 단어 일치로 사전 선별{/if}
+                {#key last}
+                    <LoreRunDetails stats={last} />
+                {/key}
             </div>
         {/if}
         <Check check={options.jev} onChange={jev => update({ jev })} name="Jev 관련성 판단" />
-        <p class="text-textcolor2">생성할 때 최근 대화와 일반 로어북 후보의 본문을 TypeSafe AI로 보냅니다. API 비용이 발생할 수 있습니다. 상시·조건부 항목은 기존 규칙을 따릅니다.</p>
+        <p class="text-textcolor2">최근 8개 메시지 중 AI 응답과 마지막 유저 입력만 일반 로어북 후보의 본문과 함께 TypeSafe AI로 보냅니다. API 비용이 발생할 수 있습니다. 상시·조건부 항목은 기존 규칙을 따릅니다.</p>
         {#if options.jev}
             <label>관련성 기준 {options.threshold.toFixed(2)}
                 <input class="w-full" type="range" min="0" max="1" step="0.01" value={options.threshold}
                     oninput={e => update({ threshold: e.currentTarget.valueAsNumber })} />
             </label>
+            <Check check={!!options.embedding} onChange={embedding => update({ embedding })} name="임베딩 사전 선별" />
+            <p class="text-textcolor2">하이파 모델({DBState.db.hypaModel || 'MiniLM'})을 사용합니다. 외부 모델은 로어 제목·본문과 검색용 메시지를 해당 업체로 보내며 비용이 발생할 수 있습니다. 첫 실행은 전체 후보를 처리하고 이후 저장한 벡터를 재사용합니다.</p>
+            {#if options.embedding}
+                <div class="flex flex-col gap-3 rounded border border-darkborderc p-3">
+                    <label>최근 메시지 {weights.length}개
+                        <input class="w-full" type="range" min="1" max={defaultWeights.length} step="1" value={weights.length}
+                            oninput={e => update({ messageCount: e.currentTarget.valueAsNumber })} />
+                    </label>
+                    <p class="text-textcolor2">최신순 상대 가중치입니다. 마지막 유저 입력보다 앞선 유저 메시지는 건너뛰고 남은 자리의 가중치 합계를 100%로 맞춥니다.</p>
+                    {#each weights as weight, i}
+                        <label class="flex items-center gap-2">
+                            <span>#{i + 1} {i === 0 ? '최신' : i + '개 전'}</span>
+                            <input class="min-w-0 flex-1" type="range" min="0" max="100" step="1" value={weight}
+                                oninput={e => setWeight(i, e.currentTarget.valueAsNumber)} />
+                            <span class="w-8 text-right tabular-nums">{weight}</span>
+                        </label>
+                    {/each}
+                    {#if !weights.some(Boolean)}<p>가중치가 모두 0이면 단어 일치로 선별합니다.</p>{/if}
+                    <button type="button" onclick={() => update({ weights: [...defaultWeights], messageCount: 4 })}>최근 4개 · 기본 가중치 복원</button>
+                    <Check check={options.excludeOoc !== false} onChange={excludeOoc => update({ excludeOoc })} name="검색에서 (OOC: …) 제외" />
+                    <Check check={options.preferTitle !== false} onChange={preferTitle => update({ preferTitle })} name="제목 일치 우선" />
+                </div>
+            {/if}
         {/if}
         <Check check={options.mcp} onChange={mcp => update({ mcp })} name="Yumi 추가 조회 (MCP)" />
         <p class="text-textcolor2">본문 모델이 현재 응답에 필요한 일반 로어를 검색하고 읽습니다. Yumi에서 도구를 지원하는 모델을 선택하세요.</p>

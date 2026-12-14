@@ -4,8 +4,8 @@ import { contextHash, type VectorArray } from "./hypamemory";
 
 export interface ContextualEmbeddingProvider {
   readonly modelId: string;
-  embedDocumentGroups(groups: string[][]): Promise<VectorArray[][]>;
-  embedQueries(queries: string[]): Promise<VectorArray[]>;
+  embedDocumentGroups(groups: string[][], signal?: AbortSignal): Promise<VectorArray[][]>;
+  embedQueries(queries: string[], signal?: AbortSignal): Promise<VectorArray[]>;
   getCacheKeySuffix(contextTexts?: string[]): string;
 }
 
@@ -47,7 +47,7 @@ class VoyageContextProvider implements ContextualEmbeddingProvider {
     return apiKey;
   }
 
-  async embedDocumentGroups(groups: string[][]): Promise<VectorArray[][]> {
+  async embedDocumentGroups(groups: string[][], signal?: AbortSignal): Promise<VectorArray[][]> {
     const apiKey = this.getApiKey();
     const batches = this.batchGroups(groups);
     const allResults: VectorArray[][] = new Array(groups.length);
@@ -55,6 +55,7 @@ class VoyageContextProvider implements ContextualEmbeddingProvider {
     let groupOffset = 0;
     for (const batch of batches) {
       const response = await globalFetch(VOYAGE_API_URL, {
+        abortSignal: signal,
         logCategory: 'embedding',
         logSource: 'memory',
         headers: {
@@ -85,9 +86,10 @@ class VoyageContextProvider implements ContextualEmbeddingProvider {
     return allResults;
   }
 
-  async embedQueries(queries: string[]): Promise<VectorArray[]> {
+  async embedQueries(queries: string[], signal?: AbortSignal): Promise<VectorArray[]> {
     const apiKey = this.getApiKey();
     const response = await globalFetch(VOYAGE_API_URL, {
+      abortSignal: signal,
       logCategory: 'embedding',
       logSource: 'memory',
       headers: {

@@ -12,6 +12,9 @@ export interface HypaProcessorV2Options {
   customEmbeddingUrl?: string;
   oaiKey?: string;
   rateLimiter?: TaskRateLimiter;
+  cacheNamespace?: string;
+  signal?: AbortSignal;
+  onDocumentMisses?: (count: number) => void;
 }
 
 export interface EmbeddingText<TMetadata> {
@@ -126,6 +129,12 @@ export class HypaProcessorV2<TMetadata> {
       }
     }
 
+    const cacheKey = (content: string, id: string) => {
+      const key = this.getCacheKey(content, ctxGroups.get(id));
+      if (!this.options.cacheNamespace) return key;
+      return `${this.options.cacheNamespace}|${saveToMemory ? 'document' : 'query'}|${key}`;
+    };
+
     // Load persistent vectors in one request instead of one request per item.
     const needsCacheLookup: EmbeddingText<TMetadata>[] = [];
     for (const item of ebdTexts) {
@@ -138,7 +147,7 @@ export class HypaProcessorV2<TMetadata> {
 
     if (needsCacheLookup.length > 0) {
       const cacheKeys = needsCacheLookup.map((item) =>
-        this.getCacheKey(item.content, ctxGroups.get(item.id))
+        cacheKey(item.content, item.id)
       );
       const cachedVectors = await bulkGetPersistedHypaVectors(cacheKeys);
 
@@ -192,6 +201,8 @@ export class HypaProcessorV2<TMetadata> {
       toEmbed.push(...additionalItems);
     }
 
+    if (saveToMemory) this.options.onDocumentMisses?.(toEmbed.length);
+    this.options.signal?.throwIfAborted();
     if (toEmbed.length === 0) {
       return ebdTexts.map((item) => resultMap.get(item.id));
     }
@@ -221,7 +232,7 @@ export class HypaProcessorV2<TMetadata> {
         group.map((item) => item.content)
       );
 
-      const results = await ctxProvider.embedDocumentGroups(groups);
+      const results = await ctxProvider.embedDocumentGroups(groups, this.options.signal);
       const vectorsToPersist: { cacheKey: string, value: { content: string, embedding: EmbeddingVector } }[] = [];
 
       for (let i = 0; i < groupEntries.length; i++) {
@@ -237,7 +248,7 @@ export class HypaProcessorV2<TMetadata> {
           };
 
           vectorsToPersist.push({
-            cacheKey: this.getCacheKey(content, ctxGroups.get(id)),
+            cacheKey: cacheKey(content, id),
             value: { content, embedding }
           });
 
@@ -252,6 +263,7 @@ export class HypaProcessorV2<TMetadata> {
     } else if (this.isLocalModel()) {
       // Local model: Sequential processing
       for (let i = 0; i < chunks.length; i++) {
+        this.options.signal?.throwIfAborted();
         // Progress callback
         this.progressCallback?.(chunks.length - i - 1);
 
@@ -261,7 +273,7 @@ export class HypaProcessorV2<TMetadata> {
         );
 
         const persistEntries = embeddings.map((embedding, j) => ({
-          cacheKey: this.getCacheKey(chunk[j].content, ctxGroups.get(chunk[j].id)),
+          cacheKey: cacheKey(chunk[j].content, chunk[j].id),
           value: { content: chunk[j].content, embedding }
         }));
         await bulkSetPersistedHypaVectors(persistEntries);
@@ -324,7 +336,7 @@ export class HypaProcessorV2<TMetadata> {
           };
 
           vectorsToPersist.push({
-            cacheKey: this.getCacheKey(content, ctxGroups.get(id)),
+            cacheKey: cacheKey(content, id),
             value: { content, embedding }
           });
 
@@ -428,6 +440,7 @@ export class HypaProcessorV2<TMetadata> {
   ): Promise<EmbeddingVector[]> {
     const db = getDatabase();
     let response = null;
+    this.options.signal?.throwIfAborted();
 
     if (this.options.model === "custom") {
       if (!this.options.customEmbeddingUrl) {
@@ -452,7 +465,7 @@ export class HypaProcessorV2<TMetadata> {
         },
       };
 
-      response = await globalFetch(replaceUrl, { ...fetchArgs, logCategory: 'embedding', logSource: 'memory' });
+      response = await globalFetch(replaceUrl, { ...fetchArgs, abortSignal: this.options.signal, logCategory: 'embedding', logSource: 'memory' });
     } else if (
       ["ada", "openai3small", "openai3large"].includes(this.options.model)
     ) {
@@ -476,11 +489,11 @@ export class HypaProcessorV2<TMetadata> {
 
       response = await globalFetch(
         "https://api.openai.com/v1/embeddings",
-        { ...fetchArgs, logCategory: 'embedding', logSource: 'memory' }
+        { ...fetchArgs, abortSignal: this.options.signal, logCategory: 'embedding', logSource: 'memory' }
       );
     } else if (isContextModel(this.options.model)) {
       const provider = getContextProvider(this.options.model);
-      return await provider.embedQueries(contents);
+      return await provider.embedQueries(contents, this.options.signal);
     } else {
       throw new Error(`Unsupported model: ${this.options.model}`);
     }

@@ -11,6 +11,7 @@ import { language } from "../../lang";
 import { downloadFile } from "../globalApi.svelte";
 import { getModuleLorebooks } from "./modules";
 import { eligibleLore, prepareLore, type LoreOptions, type LoreRun } from './loreAssistant'
+import { loreRequestText } from './scripts'
 import { CCardLib } from "@risuai/ccardlib";
 import { v4 } from "uuid";
 
@@ -121,7 +122,8 @@ export async function loadLoreBookV3Prompt(assistant?: {
     const recursiveScanning = char.loreSettings?.recursiveScanning ?? true
     if (assistant) {
         Object.assign(assistant.run, await prepareLore(assistant.options, fullLore, currentChat,
-            text => risuChatParser(text, { chara: char }), assistant.signal))
+            text => risuChatParser(text, { chara: char }), assistant.signal,
+            (message, index) => loreRequestText(char, message.data, message.role, index)))
         if (assistant.signal.aborted || DBState.db.characters[get(selectedCharID)] !== char || char.chatPage !== page ||
             char.chats[page]?.message !== currentChat) {
             return { actives: [], matchLog: [], cancelled: true }
@@ -287,6 +289,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
         tokens:number
         priority:number
         relevance?: number
+        candidateId?: string
         source:string
         inject:{
             operation:'append'|'prepend'|'replace',
@@ -630,6 +633,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
                     tokens: await tokenize(risuChatParser(content, {chara: char})),
                     priority: priority,
                     relevance,
+                    candidateId: judged ? 'l' + i : undefined,
                     source: fullLore[i].comment || `lorebook ${i}`,
                     inject: inject ?? null
                 })
@@ -671,19 +675,24 @@ export async function loadLoreBookV3Prompt(assistant?: {
     })
 
     let usedTokens = 0
+    if (scores) assistant.run.budgetExcluded = []
 
     const activesFiltered = activesSorted.filter((act) => {
         if(usedTokens + act.tokens <= loreToken){
             usedTokens += act.tokens
             return true
         }
+        if (scores && act.candidateId) assistant.run.budgetExcluded.push(act.candidateId)
         return false
     })
 
     let activesResorted = activesFiltered.sort((a,b) => {
         return b.order - a.order
     })
-    if (scores) assistant.run.selected = activesFiltered.filter(item => item.relevance !== undefined).length
+    if (scores) {
+        assistant.run.selectedIds = activesFiltered.filter(item => item.relevance !== undefined).map(item => item.candidateId)
+        assistant.run.selected = assistant.run.selectedIds.length
+    }
 
 
     const loreinjectionLores = activesResorted.filter((act) => {

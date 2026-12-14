@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { loreBook } from '../storage/database.svelte'
-import { eligibleLore, loreConversation, type LoreRun } from './loreAssistant'
+import { eligibleLore, recentLoreMessages, type LoreRun } from './loreAssistant'
 import { loadLoreBookV3Prompt } from './lorebook.svelte'
 
 const { char, moduleLore } = vi.hoisted(() => ({
@@ -26,6 +26,7 @@ vi.mock('../../lang', () => ({}))
 vi.mock('../util', () => ({}))
 vi.mock('../globalApi.svelte', () => ({ forageStorage: { createAuth: async () => 'app-auth' } }))
 vi.mock('./modules', () => ({ getModuleLorebooks: () => moduleLore }))
+vi.mock('./scripts', () => ({ loreRequestText: async (_char: unknown, data: string) => data }))
 
 const book = (key: string, flags: Partial<loreBook> = {}): loreBook => ({
     key, comment: key, insertorder: 100, mode: 'normal', alwaysActive: false,
@@ -43,11 +44,27 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals() })
 
-it('never sends disabled or reset history to Jev', () => {
-    expect(loreConversation([
+it('never sends disabled or reset history to Jev and preserves request regex indices', async () => {
+    const result = await recentLoreMessages([
         { role: 'char', data: 'old' }, { role: 'user', data: 'reset', disabled: 'allBefore' },
+        { role: 'char', data: 'comment', isComment: true },
         { role: 'char', data: 'hidden', disabled: true }, { role: 'user', data: 'visible' }
-    ])).toEqual([{ role: 'user', text: 'visible' }])
+    ], async (m, index) => index + ':' + m.data, new AbortController().signal)
+    expect(result).toEqual([{ role: 'user', data: '1:visible' }])
+})
+
+it('keeps the latest eight eligible messages in chronological order for Jev', async () => {
+    const messages = Array.from({ length: 10 }, (_, i) => ({ role: 'char' as const, data: String(i) }))
+    const result = await recentLoreMessages([...messages, { role: 'char', data: 'skip', isComment: true }],
+        async m => m.data, new AbortController().signal)
+    expect(result.map(m => m.data)).toEqual(['2', '3', '4', '5', '6', '7', '8', '9'])
+})
+
+it('keeps full messages without the former per-message and aggregate character caps', async () => {
+    const data = '시작' + '가'.repeat(7000)
+    const result = await recentLoreMessages([{ role: 'char', data }, { role: 'user', data }],
+        async m => m.data, new AbortController().signal)
+    expect(result.map(m => m.data)).toEqual([data, data])
 })
 
 it('does not call Jev in the original keyword mode', async () => {
@@ -66,6 +83,8 @@ it('respects mandatory entries, ranks ordinary lore by relevance and keeps the s
     const { actives } = await loadLoreBookV3Prompt(assist(run))
     expect(actives.map(item => item.source).sort()).toEqual(['고정', '노아'])
     expect(run.scope).toBe('this-generation')
+    expect(run.selectedIds).toEqual(['l2'])
+    expect(run.budgetExcluded).toEqual(['l3'])
     expect(JSON.parse(String(api.mock.calls[0][1].body)).entries.map((e: any) => e.title))
         .toEqual(['유우카', '노아', '세미나'])
 })

@@ -107,8 +107,6 @@ export function resetScriptCache(){
 }
 
 export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}){
-    let db = getDatabase()
-    let emoChanged = false
     data = await runLuaEditTrigger(char, mode, data, { index:chatID })
 
     if(mode === 'editdisplay'){
@@ -140,6 +138,20 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         }
     }
 
+    return applyRegexScripts(char, data, mode, chatID, cbsConditions, false)
+}
+
+// Preview the request regexes on a copy, without replaying Lua/plugin hooks,
+// changing the chat or populating the normal script cache before generation.
+export async function loreRequestText(char: character, data: string, role: 'user' | 'char', chatID: number) {
+    const parsed = risuChatParser(data, { chara: char, role })
+    return (await applyRegexScripts(char, parsed, 'editprocess', chatID, { chatRole: role }, true)).data
+}
+
+async function applyRegexScripts(char: character | simpleCharacterArgument, data: string, mode: ScriptMode,
+    chatID: number, cbsConditions: CbsConditions, preview: boolean) {
+    const db = getDatabase()
+    let emoChanged = false
     const scripts = (db.presetRegex ?? []).concat(char.customscript).concat(getModuleRegexScripts())
     // Scripts below run the synchronous parser on their own output, so a list
     // token introduced by a script template needs its manifests loaded now.
@@ -148,14 +160,14 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         ...scripts.filter((script) => script.type === mode).flatMap((script) => [script.in, script.out]),
     ])
     data = risuChatParser(data, { chatID: chatID, cbsConditions })
-    const hash = generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
-    const cached = getScriptCache(hash)
+    const hash = preview ? null : generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
+    const cached = preview ? undefined : getScriptCache(hash)
     if(cached){
         return {data: cached, emoChanged: false}
     }
     
     if(scripts.length === 0){
-        cacheScript(hash, data)
+        if (!preview) cacheScript(hash, data)
         return {data, emoChanged}
     }
     function executeScript(pscript:pScript){
@@ -198,6 +210,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
             if(outScript.startsWith('@@') || pscript.actions.length > 0){
                 if(reg.test(data)){
                     if(outScript.startsWith('@@emo ')){
+                        if (preview) return
                         const emoName = script.out.substring(6).trim()
                         let charemotions = get(CharEmotion)
                         let tempEmotion = charemotions[char.chaId]
@@ -221,8 +234,10 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                         }
                     }
                     else if((outScript.startsWith('@@inject') || pscript.actions.includes('inject')) && chatID !== -1){
-                        const selchar = db.characters[get(selectedCharID)]
-                        selchar.chats[selchar.chatPage].message[chatID].data = data
+                        if (!preview) {
+                            const selchar = db.characters[get(selectedCharID)]
+                            selchar.chats[selchar.chatPage].message[chatID].data = data
+                        }
                         data = data.replace(reg, "")
                     }
                     else if(
@@ -359,6 +374,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
 
     
 
+    if (preview) return { data, emoChanged }
     if(db.dynamicAssets && (char.type === 'simple' || char.type === 'character')
         && ((char.additionalAssets?.length ?? 0) > 0 || !!char.additionalAssetManifest)){
         if((!db.dynamicAssetsEditDisplay && mode === 'editdisplay')

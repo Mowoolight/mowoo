@@ -10,6 +10,10 @@ const { registerLore, buildJudgment } = require('./lore-assistant.cjs')
 const express = require('express')
 const entries = [{ id: 'l1', title: '노아', keys: '밀레니엄', text: '세미나의 서기' }]
 const conversation = [{ role: 'user', text: '세미나실에 들어간다' }]
+const answered = (body: string, input_tokens: number) => Response.json({
+    usage: { input_tokens },
+    answers: Object.fromEntries(Object.keys(JSON.parse(body).questions).map(id => [id, { type: 'noul', noul: 0.9 }]))
+})
 
 describe('Lore MCP and Jev', () => {
     let dir: string
@@ -77,7 +81,9 @@ describe('Lore MCP and Jev', () => {
         expect((await call('knowledge_read', { scope, ids: ['l1'] })).items[0].text).toBe('세미나의 서기')
         expect(await call('knowledge_read', { ids: ['l1'] })).toBeNull()
         expect(await call('knowledge_write', { scope })).toBeNull()
-        expect(await api('release', { scope })).toEqual({ searches: 1, reads: 1 })
+        expect(await api('release', { scope })).toEqual({
+            searches: 1, reads: 1, calls: [{ query: '세미나에서', total: 1 }, { ids: ['l1'] }]
+        })
         expect(await call('knowledge_read', { scope, ids: ['l1'] })).toBeNull()
         const args = { scope: other.scope, ids: ['l1'] }
         const first = await call('knowledge_read', args)
@@ -94,10 +100,34 @@ describe('Lore MCP and Jev', () => {
         expect((await call('knowledge_read', { scope, ids: ['l1'] })).items[0].text).toBe('세미나의 서기')
         await api('release', { scope })
     })
+    it('accepts full messages beyond the old character caps and keeps the eight-message limit', async () => {
+        const prepare = (lengths: number[]) => fetch(base + '/api/lore/prepare', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'risu-auth': 'test' },
+            body: JSON.stringify({ jev: true, entries, conversation: lengths.map(n => ({ role: 'char', text: '가'.repeat(n) })) })
+        })
+        upstream.mockImplementation(async (_url, init) => answered(init.body, 12000))
+        expect((await prepare([7100, 8000, 3803, 1, 1, 1, 1, 1])).status).toBe(200)
+        const sent = JSON.parse(upstream.mock.calls[0][1].body).state.conversation
+        expect(sent.map((m: { text: string }) => m.text.length)).toEqual([7100, 8000, 3803, 1, 1, 1, 1, 1])
+        expect((await prepare(Array(9).fill(1))).status).toBe(400)
+        expect(upstream).toHaveBeenCalledOnce()
+    })
+    it('drops only complete older messages when no question fits and never truncates the latest', async () => {
+        const latest = { role: 'user', text: '노아'.repeat(4000) }
+        const old = { role: 'char', text: '가'.repeat(22000) }
+        upstream.mockImplementation(async (_url, init) => answered(init.body, 8500))
+        const data = await api('prepare', { jev: true, entries, conversation: [old, latest] })
+        expect(data).toMatchObject({ jevMessages: 1, jevSkipped: 1 })
+        expect(JSON.parse(upstream.mock.calls[0][1].body).state.conversation).toEqual([latest])
+        const oversized = await api('prepare', { jev: true, entries, conversation: [{ role: 'user', text: '가'.repeat(32000) }] })
+        expect(oversized.warning).toBe('BUDGET')
+        expect(upstream).toHaveBeenCalledOnce()
+    })
     it('sends one shared state and returns only validated Jev probabilities', async () => {
         upstream.mockResolvedValue(new Response(JSON.stringify({ answers: { l1: { type: 'noul', noul: 0.91 } } })))
         const data = await api('prepare', { jev: true, entries, conversation })
-        expect(data).toEqual({ scores: { l1: 0.91 } })
+        expect(data).toEqual({ scores: { l1: 0.91 }, jevMs: expect.any(Number),
+            jevMessages: 1, jevSkipped: 0, jevTokens: { target: 60000, estimated: expect.any(Number) } })
         expect(upstream).toHaveBeenCalledOnce()
         const [url, init] = upstream.mock.calls[0]
         expect(url).toBe('https://api.typesafe.ai/v1/systemone')
@@ -116,13 +146,71 @@ describe('Lore MCP and Jev', () => {
         expect((await call('knowledge_search', { scope: data.scope, query: '' })).total).toBe(1)
         await api('release', { scope: data.scope })
         upstream.mockResolvedValue(new Response(JSON.stringify({ answers: { l1: { type: 'noul', noul: 8 } } })))
-        expect(await api('prepare', { jev: true, entries, conversation })).toEqual({ warning: 'BAD_RESULT' })
+        expect(await api('prepare', { jev: true, entries, conversation })).toMatchObject({ warning: 'BAD_RESULT' })
+    })
+    it('uses semantic ordering for the Jev budget without limiting MCP or changing the conversation', async () => {
+        const many = Array.from({ length: 130 }, (_, i) => ({ id: 'l' + i, title: '노아', keys: '', text: 'x'.repeat(2000) }))
+        many[129].title = '서기'
+        upstream.mockImplementation(async (_url, init) => {
+            const { questions, state } = JSON.parse(init.body)
+            expect(state.conversation).toEqual(conversation)
+            return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { type: 'noul', noul: 0.8 }])) })
+        })
+        const result = await api('prepare', { jev: true, mcp: true, entries: many, conversation,
+            embeddingOrder: many.map(entry => entry.id).reverse() })
+        expect(result.scores.l129).toBe(0.8)
+        expect(result.scores.l0).toBeUndefined()
+        expect((await call('knowledge_search', { scope: result.scope, query: '노아' })).total).toBe(129)
+        expect((await call('knowledge_read', { scope: result.scope, ids: ['l0'] })).items[0].title).toBe('노아')
+        await api('release', { scope: result.scope })
+    })
+    it('fits more than 128 short entries and counts the shared state in each question budget', () => {
+        const short = Array.from({ length: 233 }, (_, i) => ({ ...entries[0], id: 'l' + i }))
+        expect(Object.keys(buildJudgment(short, conversation).questions)).toHaveLength(233)
+        const long = { ...entries[0], id: 'l234', text: '한'.repeat(26000) }
+        expect(buildJudgment([long], conversation).questions.l234).toBeDefined()
+        expect(buildJudgment([long], [{ role: 'user', text: '가'.repeat(3000) }]).questions).toEqual({})
+    })
+    it('targets 60k across mixed text and adjusts the next request from actual usage', async () => {
+        const many = Array.from({ length: 233 }, (_, i) => ({ ...entries[0], id: 'l' + i, text: '선생님 hello '.repeat(100) }))
+        upstream.mockImplementation(async (_url, init) => answered(init.body, 63000))
+        const request = { jev: true, entries: many, conversation }
+        const first = await api('prepare', request)
+        expect(first.jevTokens.actual).toBe(63000)
+        expect(first.jevTokens.estimated).toBeGreaterThan(59000)
+        expect(first.jevTokens.estimated).toBeLessThanOrEqual(60000)
+        const next = await api('prepare', request)
+        expect(Object.keys(next.scores).length).toBeLessThan(Object.keys(first.scores).length)
+        expect(next.jevTokens.estimated).toBeLessThanOrEqual(60000)
+        expect(upstream).toHaveBeenCalledTimes(2)
+    })
+    it('shrinks once on an explicit token rejection and leaves the full catalog in MCP', async () => {
+        const many = Array.from({ length: 6 }, (_, i) => ({ ...entries[0], id: 'l' + i }))
+        upstream.mockResolvedValueOnce(Response.json({ error: { code: 'max_tokens_exceeded' } }, { status: 400 }))
+            .mockImplementationOnce(async (_url, init) => answered(init.body, 500))
+        const data = await api('prepare', { jev: true, mcp: true, entries: many, conversation,
+            embeddingOrder: many.map(e => e.id).reverse() })
+        expect(Object.keys(data.scores)).toEqual(['l5', 'l4', 'l3'])
+        expect(data.jevTokens).toMatchObject({ retried: true, actual: 500 })
+        expect(upstream).toHaveBeenCalledTimes(2)
+        expect((await call('knowledge_search', { scope: data.scope, query: '' })).total).toBe(6)
+        await api('release', { scope: data.scope })
+    })
+    it('does not retry ordinary 400s or a second token rejection', async () => {
+        const request = { jev: true, entries: [entries[0], { ...entries[0], id: 'l2' }], conversation }
+        upstream.mockResolvedValueOnce(new Response('invalid input', { status: 400 }))
+        expect((await api('prepare', request)).warning).toBe('HTTP_400')
+        expect(upstream).toHaveBeenCalledOnce()
+        upstream.mockImplementation(async () => Response.json({ code: 'max_tokens_exceeded' }, { status: 400 }))
+        expect((await api('prepare', request)).warning).toBe('MAX_TOKENS')
+        expect(upstream).toHaveBeenCalledTimes(3)
     })
     it('bounds large catalogs and prioritizes matches, excluding oversized questions', () => {
-        const many = Array.from({ length: 200 }, (_, i) => ({ id: 'l' + i, title: 'Other', keys: '', text: 'x'.repeat(900) }))
-        const body = buildJudgment([...many, { ...entries[0], id: 'l500' }, { ...entries[0], id: 'l501', text: '가'.repeat(12000) }], [{ role: 'user', text: '노아' }])
+        const many = Array.from({ length: 200 }, (_, i) => ({ id: 'l' + i, title: 'Other', keys: '', text: 'x'.repeat(1400) }))
+        const body = buildJudgment([...many, { ...entries[0], id: 'l500' }, { ...entries[0], id: 'l501', text: '가'.repeat(33000) }], [{ role: 'user', text: '노아' }])
         expect(body.questions.l500).toBeDefined()
         expect(body.questions.l501).toBeUndefined()
-        expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThan(64000)
+        expect(Buffer.byteLength(JSON.stringify(body))).toBeGreaterThan(60000)
+        expect(Object.keys(body.questions).length).toBeLessThan(200)
     })
 })

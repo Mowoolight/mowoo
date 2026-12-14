@@ -1,0 +1,98 @@
+<script lang="ts">
+    import type { Stats } from 'src/ts/process/loreAssistant'
+
+    let { stats }: { stats: Stats } = $props()
+    let filter = $state('')
+    let limit = $state(20)
+    let selected = $derived(new Set(stats.selectedIds))
+    let titles = $derived(new Map(stats.rows?.map(item => [item.id, item.title]) ?? []))
+    let rows = $derived.by(() => {
+        const term = filter.trim().toLowerCase()
+        const items = (stats.rows ?? []).filter(r => r.title.toLowerCase().includes(term) || r.id === term)
+        // Without semantic ordering, show Jev results first.
+        if (!stats.embedding && stats.scores) {
+            items.sort((a, b) => (stats.scores[b.id] ?? -1) - (stats.scores[a.id] ?? -1))
+        }
+        return items
+    })
+    function reason(id: string) {
+        if (!stats.scores) return '평가 안 됨'
+        if (stats.scores[id] === undefined) return '평가 한도 제외'
+        if (selected.has(id)) return '선별'
+        if (stats.scores[id] < stats.threshold) return '기준 미달'
+        return stats.budgetExcluded?.includes(id) ? '토큰 예산 초과' : '기존 조건 제외'
+    }
+</script>
+
+<details class="mt-2 border-t border-darkborderc pt-2">
+    <summary class="cursor-pointer font-semibold">상세 로그</summary>
+    <div class="mt-2 flex flex-col gap-2 break-words text-textcolor2">
+        {#if stats.embedding}
+            <div>{stats.embedding.model} · 캐시 {stats.embedding.cached}개 · 신규 {stats.embedding.fresh}개</div>
+            <div>적용 가중치 · 최신순<br/>
+                {#each stats.embedding.queries as q}
+                    <span class="mr-2 inline-block">#{q.slot} {q.role === 'user' ? '유저' : 'AI'} {(q.weight * 100).toFixed(1)}%</span>
+                {/each}
+            </div>
+        {/if}
+        {#if stats.jevTokens}
+            {@const usage = stats.jevTokens}
+            {#if stats.jevMessages !== undefined}
+                <div>Jev 대화 · 최근 {stats.jevMessages}개{#if stats.jevSkipped}{' '}(토큰 한도로 이전 {stats.jevSkipped}개 제외){/if}</div>
+            {/if}
+            <div>Jev 입력 · 목표 {usage.target.toLocaleString('ko-KR')}토큰<br/>
+                예상 {usage.estimated.toLocaleString('ko-KR')} · 실제 {usage.actual?.toLocaleString('ko-KR') ?? '미확인'}
+                {#if usage.retried}<br/>입력 한도 초과로 후보를 줄여 1회 재시도{/if}
+            </div>
+        {/if}
+        {#if stats.prepareMs !== undefined}
+            <div>
+                {#if stats.embeddingMs !== undefined}임베딩 {stats.embeddingMs}ms · {/if}
+                {#if stats.jevMs !== undefined}Jev {stats.jevMs}ms · {/if}
+                준비 합계 {stats.prepareMs + (stats.embeddingMs ?? 0)}ms
+            </div>
+        {/if}
+        {#if stats.searches !== undefined}
+            <div class="font-semibold text-textcolor">MCP 조회 기록 · 최근 50회</div>
+            {#each stats.calls ?? [] as call}
+                {#if 'query' in call}
+                    <p>검색 · {call.query || '전체 목록'} ({call.total}건)</p>
+                {:else}
+                    <p>읽기 · {call.ids.map(id => titles.get(id) ?? id).join(', ') || '일치 항목 없음'}</p>
+                {/if}
+            {:else}
+                <p>조회 기록 없음</p>
+            {/each}
+        {/if}
+        {#if stats.threshold !== undefined && stats.rows?.length}
+            <div class="font-semibold text-textcolor">후보별 결과 · Jev 기준 {stats.threshold.toFixed(2)}</div>
+            <input class="w-full rounded border border-darkborderc bg-transparent p-2 text-textcolor" type="search"
+                placeholder="제목 또는 ID로 찾기" aria-label="후보 검색" bind:value={filter} oninput={() => limit = 20} />
+            <div class="max-h-80 overflow-y-auto" style="overflow-wrap:anywhere">
+                {#each rows.slice(0, limit) as row (row.id)}
+                    <div class="border-b border-darkborderc py-2 tabular-nums">
+                        <div class="flex flex-wrap justify-between gap-1">
+                            <span class="text-textcolor">{row.title} · {row.id}</span>
+                            <strong class:text-green-400={selected.has(row.id)}>{reason(row.id)}</strong>
+                        </div>
+                        {#if row.titleMatch}제목 우선 · {/if}
+                        {#if row.similarity !== undefined}유사도 {row.similarity.toFixed(3)} · {/if}
+                        Jev {stats.scores?.[row.id]?.toFixed(3) ?? '—'}
+                        {#if row.similarities}
+                            <div class="text-xs">
+                                {#each row.similarities as score, i}
+                                    <span class="mr-1 inline-block">#{stats.embedding.queries[i].slot} {score.toFixed(3)}</span>
+                                {/each}
+                            </div>
+                        {/if}
+                    </div>
+                {:else}
+                    <p>일치하는 후보가 없습니다.</p>
+                {/each}
+                {#if rows.length > limit}
+                    <button class="w-full cursor-pointer py-2 text-textcolor" type="button" onclick={() => limit += 20}>더 보기 ({limit}/{rows.length})</button>
+                {/if}
+            </div>
+        {/if}
+    </div>
+</details>

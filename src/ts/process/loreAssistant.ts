@@ -1,7 +1,8 @@
 import type { loreBook, Message } from '../storage/database.svelte'
 import { writable } from 'svelte/store'
+import { embeddingQueries, rankByEmbedding, type EmbeddingOptions, type EmbeddingReport, type RankedLore } from './loreEmbedding'
 
-export interface LoreOptions {
+export interface LoreOptions extends EmbeddingOptions {
     jev: boolean
     mcp: boolean
     threshold: number
@@ -14,7 +15,22 @@ export interface LoreStatus {
     token?: string
 }
 
-export interface LoreRun {
+interface LoreDetails {
+    rows?: RankedLore[]
+    embedding?: EmbeddingReport
+    fallback?: string
+    embeddingMs?: number
+    prepareMs?: number
+    jevMs?: number
+    jevMessages?: number
+    jevSkipped?: number
+    jevTokens?: { target: number, estimated: number, actual?: number, retried?: boolean }
+    budgetExcluded?: string[]
+    threshold?: number
+    selectedIds?: string[]
+}
+
+export interface LoreRun extends LoreDetails {
     scope?: string
     scores?: Record<string, number>
     warning?: string
@@ -22,7 +38,18 @@ export interface LoreRun {
     selected?: number
 }
 
-type Stats = { candidates: number, evaluated?: number, selected?: number, searches?: number, reads?: number, warning?: string }
+interface Calls {
+    searches?: number
+    reads?: number
+    calls?: ({ query: string, total: number } | { ids: string[] })[]
+}
+export interface Stats extends LoreDetails, Calls {
+    candidates: number
+    evaluated?: number
+    scores?: Record<string, number>
+    selected?: number
+    warning?: string
+}
 export const recentLore = writable(new Map<string, Stats>())
 
 // Keep conditional entries in the original engine. In particular a lookup
@@ -34,17 +61,32 @@ export function eligibleLore(entry: loreBook) {
         !/^\s*@@/m.test(entry.content)
 }
 
-export function loreConversation(messages: Message[]) {
-    const result: { role: string, text: string }[] = []
-    let remaining = 6000
-    for (let i = messages.length - 1; i >= 0 && remaining > 0 && result.length < 12; i--) {
+type RequestText = (message: Message, index: number) => Promise<string>
+
+// Use the same indices as the main prompt loop: disabled messages don't count,
+// comments do count for indexing but must never be sent to either provider.
+export async function recentLoreMessages(messages: Message[], filter: RequestText, signal: AbortSignal) {
+    const latest: { message: Message, index: number }[] = []
+    let index = 0
+    for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i]
         if (message.disabled === 'allBefore') break
-        if (message.disabled || message.isComment) continue
-        if (!message.data || (message.role !== 'char' && message.role !== 'user')) continue
-        const text = message.data.slice(-Math.min(remaining, result.length ? 1500 : 4096))
-        result.unshift({ role: message.role, text })
-        remaining -= text.length
+        if (message.disabled) continue
+        if (latest.length < 8 && !message.isComment && (message.role === 'char' || message.role === 'user')) {
+            latest.push({ message, index })
+        }
+        index++
+    }
+    // Decide before regex/OOC cleanup. An empty continuation must never
+    // resurrect an earlier user turn. Empty slots preserve embedding weights.
+    const lastUser = latest.find(item => item.message.role === 'user')
+    const result: Message[] = []
+    for (const item of latest.reverse()) {
+        if (signal.aborted) break
+        const { message } = item
+        const keep = message.role === 'char' || item === lastUser
+        const data = keep && message.data ? await filter(message, index - item.index - 1) : ''
+        result.push({ role: message.role, data })
     }
     return result
 }
@@ -66,7 +108,7 @@ export function loreSettings(change: { key?: string, rotate?: boolean } = {}) {
 
 export async function prepareLore(
     options: LoreOptions, entries: loreBook[], messages: Message[],
-    render: (raw: string) => string, signal: AbortSignal
+    render: (raw: string) => string, signal: AbortSignal, filter: RequestText
 ): Promise<LoreRun> {
     const catalog = entries.flatMap((entry, index) => {
         if (!eligibleLore(entry)) return []
@@ -78,6 +120,42 @@ export async function prepareLore(
         return [{ id: 'l' + index, title, keys, text }]
     })
     if (!catalog.length || signal.aborted) return { candidates: 0 }
+    const details: LoreDetails = {
+        rows: catalog.map(({ id, title }) => ({ id, title })),
+        threshold: options.jev ? options.threshold ?? 0.65 : undefined
+    }
+    const recent = options.jev ? await recentLoreMessages(messages, filter, signal) : []
+    if (signal.aborted) return {}
+    const conversation = recent.filter(m => m.data?.trim()).map(m => ({ role: m.role, text: m.data }))
+    if (options.jev && options.embedding) {
+        const queries = embeddingQueries(recent, options)
+        if (queries.length) {
+            const started = performance.now()
+            const controller = new AbortController()
+            const stop = () => controller.abort()
+            signal.addEventListener('abort', stop, { once: true })
+            const deadline = setTimeout(stop, 60000)
+            try {
+                const ranked = await Promise.race([
+                    rankByEmbedding(catalog, queries, options.preferTitle !== false, controller.signal),
+                    new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }))
+                ])
+                details.rows = ranked.rows
+                details.embedding = ranked.report
+            } catch {
+                if (signal.aborted) return {}
+                details.fallback = controller.signal.aborted ? '임베딩 시간 초과' : '임베딩 실패'
+            } finally {
+                clearTimeout(deadline)
+                signal.removeEventListener('abort', stop)
+                details.embeddingMs = Math.round(performance.now() - started)
+            }
+        } else {
+            details.fallback = '검색에 쓸 메시지 없음'
+        }
+    }
+    if (signal.aborted) return {}
+    const started = performance.now()
     const timer = new AbortController()
     const abort = () => timer.abort()
     signal.addEventListener('abort', abort, { once: true })
@@ -85,12 +163,13 @@ export async function prepareLore(
     try {
         const result = await post<LoreRun>('prepare', {
             jev: options.jev, mcp: options.mcp, entries: catalog,
-            conversation: options.jev ? loreConversation(messages) : []
+            conversation, embeddingOrder: details.embedding ? details.rows.map(row => row.id) : undefined
         }, timer.signal)
         if (options.mcp && !result.scope) result.warning = [result.warning, 'MCP_UNAVAILABLE'].filter(Boolean).join(', ')
-        return { ...result, candidates: catalog.length }
+        return { ...details, ...result, candidates: catalog.length, prepareMs: Math.round(performance.now() - started) }
     } catch (error) {
-        return { candidates: catalog.length, warning: error instanceof Error ? error.message : 'LORE_UNAVAILABLE' }
+        return { ...details, candidates: catalog.length, prepareMs: Math.round(performance.now() - started),
+            warning: error instanceof Error ? error.message : 'LORE_UNAVAILABLE' }
     } finally {
         clearTimeout(timeout)
         signal.removeEventListener('abort', abort)
@@ -100,12 +179,12 @@ export async function prepareLore(
 export async function finishLore(chatId: string, run: LoreRun) {
     if (run.candidates === undefined) return
     // Best effort on navigation/offline; the server also expires abandoned scopes.
-    const counts = run.scope ? await post<Pick<Stats, 'searches' | 'reads'>>('release', { scope: run.scope }).catch(() => ({})) : {}
+    const counts = run.scope ? await post<Calls>('release', { scope: run.scope }).catch(() => ({})) : {}
     if (!chatId) return
     recentLore.update(history => {
         history.delete(chatId)
-        history.set(chatId, { candidates: run.candidates, evaluated: run.scores && Object.keys(run.scores).length,
-            selected: run.selected, warning: run.warning, ...counts })
+        const { scope, ...stats } = run
+        history.set(chatId, { ...stats, candidates: run.candidates, evaluated: run.scores && Object.keys(run.scores).length, ...counts })
         if (history.size > 32) history.delete(history.keys().next().value)
         return history
     })
