@@ -4017,6 +4017,7 @@ app.delete('/proxy-stream-jobs/:jobId', async (req, res) => {
 const { createModelJobs } = require('./model-jobs.cjs');
 const modelJobs = createModelJobs({ saveDir: savePath, logger });
 modelJobs.registerRoutes(app, { auth: checkProxyAuth });
+require('./lore-assistant.cjs').registerLore(app, { saveDir: savePath, auth: checkProxyAuth });
 
 // app.get('/api/password', async(req, res)=> {
 //     if(password === ''){

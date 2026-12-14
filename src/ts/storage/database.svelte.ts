@@ -1115,6 +1115,7 @@ export interface Database{
     aiModel: string
     jailbreakToggle:boolean
     loreBookDepth: number
+    loreAssistants?: Record<string, import('../process/loreAssistant').LoreOptions>
     loreBookToken: number,
     cipherChat: boolean,
     loreBook: {

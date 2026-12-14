@@ -7,6 +7,7 @@
     import Check from "../../UI/GUI/CheckInput.svelte";
     import NumberInput from "../../UI/GUI/NumberInput.svelte";
     import LoreBookList from "./LoreBookList.svelte";
+    import LoreAssistantSettings from "./LoreAssistantSettings.svelte";
     import Help from "src/lib/Others/Help.svelte";
     import { selectedCharID } from "src/ts/stores.svelte";
 
@@ -77,6 +78,9 @@
     {/if}
     <LoreBookList globalMode={globalMode} submenu={submenu} />
 {:else}
+    {#key DBState.db.characters[$selectedCharID].chaId}
+        <LoreAssistantSettings chaId={DBState.db.characters[$selectedCharID].chaId} />
+    {/key}
     {#if DBState.db.characters[$selectedCharID].loreSettings}
         <div class="flex items-center mt-4">
             <Check check={false} onChange={() => {

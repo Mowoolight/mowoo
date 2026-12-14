@@ -10,6 +10,7 @@ import { alertError, notifySuccess } from "../alert";
 import { language } from "../../lang";
 import { downloadFile } from "../globalApi.svelte";
 import { getModuleLorebooks } from "./modules";
+import { eligibleLore, prepareLore, type LoreOptions, type LoreRun } from './loreAssistant'
 import { CCardLib } from "@risuai/ccardlib";
 import { v4 } from "uuid";
 
@@ -102,7 +103,9 @@ export function addLorebookFolder(type:number) {
     }
 }
 
-export async function loadLoreBookV3Prompt(){
+export async function loadLoreBookV3Prompt(assistant?: {
+    options: LoreOptions, signal: AbortSignal, run: LoreRun
+}){
     const selectedID = get(selectedCharID)
     const char = DBState.db.characters[selectedID]
     const page = char.chatPage
@@ -116,6 +119,16 @@ export async function loadLoreBookV3Prompt(){
     const fullWordMatchingSetting = char.loreSettings?.fullWordMatching ?? false
     const chatLength = currentChat.length + 1 //includes first message
     const recursiveScanning = char.loreSettings?.recursiveScanning ?? true
+    if (assistant) {
+        Object.assign(assistant.run, await prepareLore(assistant.options, fullLore, currentChat,
+            text => risuChatParser(text, { chara: char }), assistant.signal))
+        if (assistant.signal.aborted || DBState.db.characters[get(selectedCharID)] !== char || char.chatPage !== page ||
+            char.chats[page]?.message !== currentChat) {
+            return { actives: [], matchLog: [], cancelled: true }
+        }
+    }
+    const scores = assistant?.run.scores
+    const threshold = assistant?.options.threshold ?? 0.65
     let recursivePrompt:{
         prompt: string,
         source: string,
@@ -273,6 +286,7 @@ export async function loadLoreBookV3Prompt(){
         order:number
         tokens:number
         priority:number
+        relevance?: number
         source:string
         inject:{
             operation:'append'|'prepend'|'replace',
@@ -293,6 +307,11 @@ export async function loadLoreBookV3Prompt(){
             if(!fullLore[i].alwaysActive && !fullLore[i].key){
                 continue
             }
+            // Only ordinary lore is replaced by judgment. Anything outside
+            // the input budget remains available to MCP, not auto-injected.
+            const judged = !!scores && eligibleLore(fullLore[i])
+            const relevance = judged ? scores['l' + i] : undefined
+            if (judged && !(relevance >= threshold)) continue
             let activated = true
             let pos = ''
             let inject:{
@@ -550,7 +569,7 @@ export async function loadLoreBookV3Prompt(){
             })
             
 
-            if(!activated || forceState !== 'none' || fullLore[i].alwaysActive){
+            if(!activated || forceState !== 'none' || fullLore[i].alwaysActive || judged){
                 //if the lore is not activated or force activated, skip the search
             }
             else{
@@ -610,6 +629,7 @@ export async function loadLoreBookV3Prompt(){
                     // evaluation has no side effects like setvar.
                     tokens: await tokenize(risuChatParser(content, {chara: char})),
                     priority: priority,
+                    relevance,
                     source: fullLore[i].comment || `lorebook ${i}`,
                     inject: inject ?? null
                 })
@@ -641,6 +661,12 @@ export async function loadLoreBookV3Prompt(){
     }
 
     const activesSorted = actives.sort((a,b) => {
+        if (scores) {
+            // Leave room for mandatory and explicitly triggered entries first.
+            if (a.relevance === undefined && b.relevance !== undefined) return -1
+            if (b.relevance === undefined && a.relevance !== undefined) return 1
+            if (a.relevance !== undefined && b.relevance !== undefined) return b.relevance - a.relevance
+        }
         return b.priority - a.priority
     })
 
@@ -657,6 +683,7 @@ export async function loadLoreBookV3Prompt(){
     let activesResorted = activesFiltered.sort((a,b) => {
         return b.order - a.order
     })
+    if (scores) assistant.run.selected = activesFiltered.filter(item => item.relevance !== undefined).length
 
 
     const loreinjectionLores = activesResorted.filter((act) => {

@@ -7,6 +7,7 @@ import { language } from "../../lang";
 import { alertError, notifyError } from "../alert";
 import { parseChatML } from "../parser/chatML";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
+import { loreInstructions, finishLore, type LoreRun } from './loreAssistant'
 import { findCharacterbyId, getAuthorNoteDefaultText, getPersonaPrompt, getUserName, isLastCharPunctuation, trimUntilPunctuation, parseToggleSyntax, prebuiltAssetCommand } from "../util";
 import { requestChatData } from "./request/request";
 import { stableDiff } from "./stableDiff";
@@ -119,10 +120,12 @@ function promptCbsSources(char:character, chat:Chat):string[] {
 
 export async function sendChat(chatProcessIndex = -1, arg:Parameters<typeof runSendChat>[1] = {}):Promise<boolean> {
     const target = getSendTarget()
+    const loreRun: LoreRun = {}
     try {
-        return await runSendChat(chatProcessIndex, arg)
+        return await runSendChat(chatProcessIndex, arg, loreRun)
     }
     finally {
+        void finishLore(target.chatId, loreRun)
         if (!arg.preview && !arg.previewPrompt) saveSendTargetIfHidden(target)
     }
 }
@@ -135,7 +138,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     preview?:boolean
     previewPrompt?:boolean
     responseStartedAt?:number
-} = {}):Promise<boolean> {
+} = {}, loreRun: LoreRun = {}):Promise<boolean> {
 
     chatProcessStage.set(0)
     // Callers without a signal (multisend, commands, dev tools) get an
@@ -553,7 +556,24 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
     }
 
-    const lorepmt = await loadLoreBookV3Prompt()
+    const options = !arg.preview && !arg.previewPrompt && DBState.db.loreAssistants?.[currentChar.chaId]
+    const useAssistant = options && (options.jev || options.mcp)
+    const chatChanged = () => DBState.db.characters[get(selectedCharID)]?.chaId !== currentChar.chaId ||
+        DBState.db.characters[get(selectedCharID)]?.chats?.[nowChatroom.chatPage]?.id !== realChatId
+    const lorepmt = useAssistant && chatChanged() ? null : await loadLoreBookV3Prompt(
+        useAssistant ? { options, signal: abortSignal, run: loreRun } : undefined)
+    if (!lorepmt || lorepmt.cancelled || (useAssistant && chatChanged())) {
+        endGeneration(genKey, { generationId })
+        if (realChatId) clearPendingSend(realChatId)
+        return false
+    }
+    if (loreRun.warning) {
+        const fallback = options && options.jev && !loreRun.scores ? ' · 키워드 방식으로 진행합니다.' : ''
+        notifyError('Lorebook: ' + loreRun.warning + fallback)
+    }
+    if (loreRun.scope) {
+        unformated.postEverything.push({ role: 'system', content: loreInstructions(loreRun.scope) })
+    }
 
     const positionRegex = /{{position::(.+?)}}/g
     const replaceposition = (text:string):{text:string, replaced:boolean} => {
