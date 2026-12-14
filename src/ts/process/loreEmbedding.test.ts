@@ -43,10 +43,11 @@ beforeEach(() => {
     disk.clear()
     hypaVectorCache.clear()
     db.hypaModel = 'voyageContext4'
+    db.voyageApiKey = 'test'
     api.mockReset().mockImplementation(async (_url, { body }) => ({
-        ok: true, data: { data: body.inputs.map((group: string[]) => ({
-            data: group.map(text => ({ embedding: text.includes('서기') ? [1, 0] : [0, 1] }))
-        })) }
+        ok: true, data: { data: body.input.map((text: string, index: number) => ({
+            index, embedding: text.includes('서기') ? [1, 0] : [0, 1]
+        })).reverse() }
     }))
 })
 
@@ -70,23 +71,77 @@ it('renormalizes the latest four slots, including repeated continuations and dis
     expect(embeddingQueries([...input, { ...user('reset'), disabled: 'allBefore' }, { ...ai('hidden'), isComment: true }], {})).toEqual([])
 })
 
-it('uses separate document groups, one query batch, weighted scores and optional title priority', async () => {
+it('pins lore to Voyage Large, uses indexed document/query responses and never gives titles absolute priority', async () => {
     const q = embeddingQueries([ai('회계'), user('유우카와 서기를 찾자')], { weights: [80, 20] })
     const first = await rankByEmbedding(catalog, q, false, signal())
     expect(first.rows[0]).toMatchObject({ id: 'l1', similarity: 0.8, similarities: [1, 0] })
-    expect(first.report).toMatchObject({ fresh: 2, cached: 0 })
+    expect(first.report).toMatchObject({ model: 'voyage-4-large', fresh: 2, cached: 0 })
     expect(api).toHaveBeenCalledTimes(2)
-    expect(api.mock.calls[0][1].body.inputs).toEqual([['유우카\n회계'], ['노아\n서기']])
-    expect(api.mock.calls[1][1].body.inputs).toEqual([['유우카와 서기를 찾자'], ['회계']])
+    expect(api.mock.calls[0][0]).toBe('https://api.voyageai.com/v1/embeddings')
+    expect(api.mock.calls[0][1]).toMatchObject({
+        headers: { Authorization: 'Bearer test' },
+        body: { input: ['유우카\n회계', '노아\n서기'], input_type: 'document', model: 'voyage-4-large' }
+    })
+    expect(api.mock.calls[1][1].body).toEqual({ input: ['유우카와 서기를 찾자', '회계'], input_type: 'query', model: 'voyage-4-large' })
+    expect(db.hypaModel).toBe('voyageContext4')
     hypaVectorCache.clear()
     const second = await rankByEmbedding(catalog, q, true, signal())
-    expect(second.rows[0]).toMatchObject({ id: 'l0', titleMatch: true })
+    expect(second.rows[0].id).toBe('l1')
+    expect(second.rows[1].aliasBonus).toBeCloseTo(0.096)
     expect(second.report).toMatchObject({ fresh: 0, cached: 2 })
     expect(api).toHaveBeenCalledTimes(2)
     const edited = await rankByEmbedding([catalog[0], { ...catalog[1], text: '새 서기' }], q, true, signal())
     expect(edited.report).toMatchObject({ fresh: 1, cached: 1 })
-    expect(api.mock.calls[2][1].body.inputs).toEqual([['노아\n새 서기']])
+    expect(api.mock.calls[2][1].body.input).toEqual(['노아\n새 서기'])
     db.hypaModel = 'voyageContext3'
+    expect((await rankByEmbedding(catalog, q, true, signal())).report.fresh).toBe(0)
+})
+
+it('weights multilingual full names and individual aliases once per message, without overriding cosine similarity', async () => {
+    const title = '야가 마사미치 (Masamichi Yaga/夜蛾 正道)'
+    const items = [{ ...catalog[0], title }]
+    for (const text of ['야가 마사미치가', 'MASAMICHI YAGA', '夜蛾 正道は', '야가 마사미치, 야가, Yaga']) {
+        const { rows } = await rankByEmbedding(items, embeddingQueries([user(text)], {}), true, signal())
+        expect(rows[0].aliasBonus).toBeCloseTo(0.12)
+    }
+    for (const text of ['야가가', '마사미치를', 'Masamichi', 'Yaga', '夜蛾', '正道']) {
+        const { rows } = await rankByEmbedding(items, embeddingQueries([user(text)], {}), true, signal())
+        expect(rows[0].aliasBonus).toBeCloseTo(0.06)
+    }
+    const q = embeddingQueries([ai('야가'), user(''), ai('夜蛾 正道'), user('(OOC: 계속)')], {})
+    const { rows } = await rankByEmbedding(items, q, true, signal())
+    expect(rows[0].aliasBonus).toBeCloseTo(0.12 * 0.8 + 0.06 * 0.2)
+    expect(rows[0].rankScore).toBeCloseTo(rows[0].similarity + rows[0].aliasBonus)
+    expect((await rankByEmbedding(items, q, false, signal())).rows[0].aliasBonus).toBe(0)
+})
+
+it('does not boost substrings, single characters, same-script descriptions or fallback keys', async () => {
+    const items = ['마리 (Mari)', '히마리', '노아 (평상복)', '윤 정', '마리나', '유우카'].map((title, i) =>
+        ({ id: 'l' + i, title, text: 'test', hasTitle: i !== 5 }))
+    const q = embeddingQueries([user('히마리가 마리나에게 Marine 평상복 윤 유우카')], {})
+    const { rows } = await rankByEmbedding(items, q, true, signal())
+    expect(rows.filter(r => r.aliasBonus).map(r => r.title)).toEqual(['히마리', '마리나'])
+    for (const text of ['마리가', '마리는', '마리에게', '「Mari」']) {
+        const result = await rankByEmbedding(items, embeddingQueries([user(text)], {}), true, signal())
+        expect(result.rows[0]).toMatchObject({ id: 'l0', aliasBonus: 0.12 })
+    }
+})
+
+it('keeps Hypa on its configured context provider with a separate document cache', async () => {
+    const { HypaProcessorV2 } = await import('./memory/hypamemoryv2')
+    await rankByEmbedding(catalog, embeddingQueries([user('서기')], {}), true, signal())
+    api.mockResolvedValueOnce({ ok: true, data: { data: [{ data: [{ embedding: [0, 1] }] }] } })
+    await new HypaProcessorV2().addTexts([{ id: 'l0', content: '유우카\n회계' }])
+    expect(api.mock.calls[2][1].body).toMatchObject({ model: 'voyage-context-4', inputs: [['유우카\n회계']] })
+})
+
+it('splits long documents across batches and rejects incomplete responses before caching', async () => {
+    const q = embeddingQueries([user('서기')], {})
+    const large = catalog.map(item => ({ ...item, text: '가'.repeat(20000) }))
+    await rankByEmbedding(large, q, true, signal())
+    expect(api.mock.calls.map(([, arg]) => arg.body.input.length)).toEqual([1, 1, 1])
+    api.mockResolvedValueOnce({ ok: true, data: { data: [{ index: 0, embedding: [1, 0] }] } })
+    await expect(rankByEmbedding(catalog, q, true, signal())).rejects.toThrow()
     expect((await rankByEmbedding(catalog, q, true, signal())).report.fresh).toBe(2)
 })
 
@@ -112,7 +167,7 @@ it('shares full request-regex output between Jev and embeddings without Lua, plu
     const body = JSON.parse(String(post.mock.calls[0][1].body))
     expect(filter).toHaveBeenCalledTimes(2)
     expect(body.conversation).toEqual([{ role: 'char', text: '노아 서기' + tail }, { role: 'user', text: '(OOC: 계속)' }])
-    expect(api.mock.calls[1][1].body.inputs).toEqual([['노아 서기' + tail]])
+    expect(api.mock.calls[1][1].body.input).toEqual(['노아 서기' + tail])
     expect(messages[0].data).toContain('<status>상태</status>secret')
 })
 
@@ -126,7 +181,7 @@ it('uses only the newest user turn for both providers without shifting the AI sl
     expect(JSON.parse(String(post.mock.calls[0][1].body)).conversation).toEqual([
         { role: 'char', text: '첫 장면' }, { role: 'char', text: '두 번째 장면' }, { role: 'user', text: '현재 입력' }
     ])
-    expect(api.mock.calls[1][1].body.inputs).toEqual([['현재 입력'], ['두 번째 장면'], ['첫 장면']])
+    expect(api.mock.calls[1][1].body.input).toEqual(['현재 입력', '두 번째 장면', '첫 장면'])
     expect(run.embedding.queries.map(q => [q.slot, q.weight])).toEqual([[1, 0.5], [2, 0.4], [4, 0.1]])
     expect(messages[2].data).toBe('excluded')
 })
@@ -151,7 +206,7 @@ it('keeps the last OOC turn for Jev but never substitutes an older user input fo
     expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({
         embeddingOrder: ['l1', 'l0'], conversation: [{ text: '서기' }, { text: '(OOC: 이어줘)' }]
     })
-    expect(api.mock.calls[1][1].body.inputs).toEqual([['서기']])
+    expect(api.mock.calls[1][1].body.input).toEqual(['서기'])
     await finishLore('chat', run)
     const stats = get(recentLore).get('chat')
     expect(stats).toMatchObject({ evaluated: 1, searches: 1, calls: [{ query: '서기', total: 1 }] })

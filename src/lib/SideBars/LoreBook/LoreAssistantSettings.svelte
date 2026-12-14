@@ -80,9 +80,12 @@
                     oninput={e => update({ threshold: e.currentTarget.valueAsNumber })} />
             </label>
             <Check check={!!options.embedding} onChange={embedding => update({ embedding })} name="임베딩 사전 선별" />
-            <p class="text-textcolor2">하이파 모델({DBState.db.hypaModel || 'MiniLM'})을 사용합니다. 외부 모델은 로어 제목·본문과 검색용 메시지를 해당 업체로 보내며 비용이 발생할 수 있습니다. 첫 실행은 전체 후보를 처리하고 이후 저장한 벡터를 재사용합니다.</p>
+            <p class="text-textcolor2">로어북은 Voyage 4 Large 고정입니다. 하이파의 Voyage API Key만 공유하며 하이파 모델은 바뀌지 않습니다. 로어 제목·본문과 검색용 메시지를 Voyage에 보내며 비용이 발생할 수 있습니다. 첫 실행 후 저장한 벡터를 재사용합니다.</p>
             {#if options.embedding}
                 <div class="flex flex-col gap-3 rounded border border-darkborderc p-3">
+                    {#if !DBState.db.voyageApiKey?.trim()}
+                        <p>Voyage API Key가 없어 단어 일치로 선별합니다. 하이파 설정에서 키를 입력하세요.</p>
+                    {/if}
                     <label>최근 메시지 {weights.length}개
                         <input class="w-full" type="range" min="1" max={defaultWeights.length} step="1" value={weights.length}
                             oninput={e => update({ messageCount: e.currentTarget.valueAsNumber })} />
@@ -99,7 +102,10 @@
                     {#if !weights.some(Boolean)}<p>가중치가 모두 0이면 단어 일치로 선별합니다.</p>{/if}
                     <button type="button" onclick={() => update({ weights: [...defaultWeights], messageCount: 4 })}>최근 4개 · 기본 가중치 복원</button>
                     <Check check={options.excludeOoc !== false} onChange={excludeOoc => update({ excludeOoc })} name="검색에서 (OOC: …) 제외" />
-                    <Check check={options.preferTitle !== false} onChange={preferTitle => update({ preferTitle })} name="제목 일치 우선" />
+                    <Check check={options.preferTitle !== false} onChange={preferTitle => update({ preferTitle })} name="제목·별칭 가산점" />
+                    {#if options.preferTitle !== false}
+                        <p class="text-textcolor2">제목에서 이름과 다른 문자로 쓴 괄호 속 표기를 찾습니다. 전체 이름 +0.12, 개별 이름 +0.06 중 메시지별 최고점에 해당 가중치를 곱합니다. Jev 점수는 바뀌지 않습니다.</p>
+                    {/if}
                 </div>
             {/if}
         {/if}

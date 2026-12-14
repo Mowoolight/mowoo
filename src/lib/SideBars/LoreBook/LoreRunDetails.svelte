@@ -1,20 +1,18 @@
 <script lang="ts">
-    import type { Stats } from 'src/ts/process/loreAssistant'
+    import { loreResultRows, type LoreSort, type Stats } from 'src/ts/process/loreAssistant'
 
     let { stats }: { stats: Stats } = $props()
     let filter = $state('')
+    let sort = $state<LoreSort>('rank')
     let limit = $state(20)
     let selected = $derived(new Set(stats.selectedIds))
     let titles = $derived(new Map(stats.rows?.map(item => [item.id, item.title]) ?? []))
-    let rows = $derived.by(() => {
-        const term = filter.trim().toLowerCase()
-        const items = (stats.rows ?? []).filter(r => r.title.toLowerCase().includes(term) || r.id === term)
-        // Without semantic ordering, show Jev results first.
-        if (!stats.embedding && stats.scores) {
-            items.sort((a, b) => (stats.scores[b.id] ?? -1) - (stats.scores[a.id] ?? -1))
-        }
-        return items
-    })
+    let rows = $derived(loreResultRows(stats, filter, sort))
+    let list = $state<HTMLDivElement>()
+    function resetList() {
+        limit = 20
+        if (list) list.scrollTop = 0
+    }
     function reason(id: string) {
         if (!stats.scores) return '평가 안 됨'
         if (stats.scores[id] === undefined) return '평가 한도 제외'
@@ -66,18 +64,30 @@
         {/if}
         {#if stats.threshold !== undefined && stats.rows?.length}
             <div class="font-semibold text-textcolor">후보별 결과 · Jev 기준 {stats.threshold.toFixed(2)}</div>
+            {#if stats.embedding}
+                <label class="flex items-center gap-2">정렬
+                    <select class="min-w-0 flex-1 rounded border border-darkborderc bg-darkbg p-2 text-textcolor"
+                        value={sort} onchange={e => { sort = e.currentTarget.value as LoreSort; resetList() }}>
+                        <option value="rank">사전 선별 순 (가산점 포함)</option>
+                        <option value="jev" disabled={!stats.scores}>Jev 점수 높은 순</option>
+                        <option value="embedding">임베딩 점수 높은 순</option>
+                    </select>
+                </label>
+            {/if}
             <input class="w-full rounded border border-darkborderc bg-transparent p-2 text-textcolor" type="search"
-                placeholder="제목 또는 ID로 찾기" aria-label="후보 검색" bind:value={filter} oninput={() => limit = 20} />
-            <div class="max-h-80 overflow-y-auto" style="overflow-wrap:anywhere">
+                placeholder="제목 또는 ID로 찾기" aria-label="후보 검색" bind:value={filter} oninput={resetList} />
+            <div bind:this={list} class="max-h-80 overflow-y-auto" style="overflow-wrap:anywhere">
                 {#each rows.slice(0, limit) as row (row.id)}
                     <div class="border-b border-darkborderc py-2 tabular-nums">
                         <div class="flex flex-wrap justify-between gap-1">
                             <span class="text-textcolor">{row.title} · {row.id}</span>
                             <strong class:text-green-400={selected.has(row.id)}>{reason(row.id)}</strong>
                         </div>
-                        {#if row.titleMatch}제목 우선 · {/if}
-                        {#if row.similarity !== undefined}유사도 {row.similarity.toFixed(3)} · {/if}
+                        {#if row.similarity !== undefined}임베딩 {row.similarity.toFixed(3)} · {/if}
                         Jev {stats.scores?.[row.id]?.toFixed(3) ?? '—'}
+                        {#if row.aliasBonus > 0}
+                            <div>별칭 +{row.aliasBonus.toFixed(3)} · 사전 선별 {row.rankScore.toFixed(3)}</div>
+                        {/if}
                         {#if row.similarities}
                             <div class="text-xs">
                                 {#each row.similarities as score, i}

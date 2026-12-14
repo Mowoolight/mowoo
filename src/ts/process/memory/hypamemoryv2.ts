@@ -8,7 +8,7 @@ import { appendLastPath } from "src/ts/util";
 import { isMobile } from "src/ts/platform";
 
 export interface HypaProcessorV2Options {
-  model?: HypaModel;
+  model?: HypaModel | "voyage-4-large";
   customEmbeddingUrl?: string;
   oaiKey?: string;
   rateLimiter?: TaskRateLimiter;
@@ -216,7 +216,9 @@ export class HypaProcessorV2<TMetadata> {
       `Optimal chunk size for ${this.options.model}: ${chunkSize}`
     );
 
-    const chunks = this.chunkArray(toEmbed, chunkSize);
+    const chunks = this.options.model === "voyage-4-large"
+      ? this.voyageBatches(toEmbed, chunkSize)
+      : this.chunkArray(toEmbed, chunkSize);
 
     if (ctxProvider && saveToMemory) {
       const metadataGroups = new Map<TMetadata, EmbeddingText<TMetadata>[]>();
@@ -414,6 +416,27 @@ export class HypaProcessorV2<TMetadata> {
     return Object.keys(localModels.models).includes(this.options.model);
   }
 
+  // Keep mixed-language batches below Voyage's 120K token limit using a
+  // conservative UTF-8 byte budget. A long individual input stays intact.
+  private voyageBatches(items: EmbeddingText<TMetadata>[], maxItems: number) {
+    const encoder = new TextEncoder();
+    const batches: EmbeddingText<TMetadata>[][] = [];
+    let batch: EmbeddingText<TMetadata>[] = [];
+    let bytes = 0;
+    for (const item of items) {
+      const size = encoder.encode(item.content).length;
+      if (batch.length && (batch.length >= maxItems || bytes + size > 110_000)) {
+        batches.push(batch);
+        batch = [];
+        bytes = 0;
+      }
+      batch.push(item);
+      bytes += size;
+    }
+    if (batch.length) batches.push(batch);
+    return batches;
+  }
+
   private chunkArray<T>(array: T[], size: number): T[][] {
     const chunks: T[][] = [];
 
@@ -441,6 +464,31 @@ export class HypaProcessorV2<TMetadata> {
     const db = getDatabase();
     let response = null;
     this.options.signal?.throwIfAborted();
+
+    if (this.options.model === "voyage-4-large") {
+      const key = db.voyageApiKey?.trim();
+      if (!key) throw new Error("Voyage API key missing");
+      const result = await globalFetch("https://api.voyageai.com/v1/embeddings", {
+        abortSignal: this.options.signal,
+        logCategory: "embedding",
+        logSource: "memory",
+        headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        body: { model: this.options.model, input: contents, input_type: inputType },
+      });
+      const data = result.data?.data;
+      if (!result.ok || !Array.isArray(data) || data.length !== contents.length) {
+        throw new Error("Voyage embedding request failed");
+      }
+      const vectors: number[][] = new Array(contents.length);
+      for (const { index, embedding } of data) {
+        if (!Number.isInteger(index) || index < 0 || index >= contents.length || vectors[index] ||
+            !Array.isArray(embedding) || !embedding.length || !embedding.every(Number.isFinite)) {
+          throw new Error("Invalid Voyage embedding response");
+        }
+        vectors[index] = embedding;
+      }
+      return vectors;
+    }
 
     if (this.options.model === "custom") {
       if (!this.options.customEmbeddingUrl) {

@@ -56,13 +56,77 @@ export function embeddingQueries(messages: Message[], options: EmbeddingOptions)
     return queries
 }
 
-export interface LoreCandidate { id: string, title: string, text: string }
+const normalize = (s: string) => s.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
+const fullBonus = 0.12
+const partBonus = 0.06
+
+function script(text: string) {
+    if (/\p{Script=Hangul}/u.test(text)) return 'ko'
+    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return 'cjk'
+    if (/\p{Script=Latin}/u.test(text)) return 'latin'
+    return 'other'
+}
+
+// Keep titles as data, never interpret activation keys or title text as regex.
+function titleAliases(title: string) {
+    const aliases = new Map<string, number>()
+    const add = (name: string, bonus: number) => {
+        if ([...name].length < 2 || !/\p{L}/u.test(name)) return
+        aliases.set(name, Math.max(aliases.get(name) ?? 0, bonus))
+    }
+    const value = normalize(title)
+    const main = value.replace(/\([^()]*\)/g, ' ').trim().replace(/\s+/g, ' ')
+    const names = main.split('/')
+    const primary = script(names[0])
+    for (const group of value.matchAll(/\(([^()]*)\)/g)) {
+        for (const part of group[1].split('/')) {
+            // e.g. 노아 (Noa) is an alternate spelling; 노아 (평상복) is not.
+            if (script(part) !== primary) names.push(part)
+        }
+    }
+    for (const name of names) {
+        const full = name.trim()
+        add(full, fullBonus)
+        for (const part of full.split(' ')) add(part, partBonus)
+    }
+    return aliases
+}
+
+const wordChar = /[\p{L}\p{M}\p{N}_]/u
+const suffix = /^(?:이|가|은|는|을|를|와|과|의|도|만|에|에서|에게|한테|께|으로|로|랑|이랑|아|야|부터|까지|처럼|보다|라고|이라고|라는|이라는|에게서|한테서|하고|が|は|を|の|に|と|も)(?:는|도|만)?(?![\p{L}\p{M}\p{N}_])/u
+
+function mentions(text: string, name: string) {
+    for (let i = text.indexOf(name); i !== -1; i = text.indexOf(name, i + 1)) {
+        if (i && wordChar.test(text[i - 1])) continue
+        const end = i + name.length
+        if (end === text.length || !wordChar.test(text[end]) || suffix.test(text.slice(end))) return true
+    }
+    return false
+}
+
+// Only the strongest hit in each message counts, regardless of repetition.
+function aliasBonus(title: string, messages: { text: string, weight: number }[]) {
+    const aliases = titleAliases(title)
+    let total = 0
+    for (const { text, weight } of messages) {
+        let best = 0
+        for (const [name, bonus] of aliases) {
+            if (bonus > best && mentions(text, name)) best = bonus
+            if (best === fullBonus) break
+        }
+        total += best * weight
+    }
+    return total
+}
+
+export interface LoreCandidate { id: string, title: string, text: string, hasTitle?: boolean }
 export interface RankedLore {
     id: string
     title: string
     similarities?: number[]
     similarity?: number
-    titleMatch?: boolean
+    aliasBonus?: number
+    rankScore?: number
 }
 
 export interface EmbeddingReport {
@@ -79,25 +143,21 @@ export async function rankByEmbedding(
     signal.throwIfAborted()
     let fresh = 0
     const processor = new HypaProcessorV2<string>({
-        cacheNamespace: 'lore-v1', signal, onDocumentMisses: count => { fresh = count }
+        model: 'voyage-4-large', cacheNamespace: 'lore-v1', signal, onDocumentMisses: count => { fresh = count }
     })
-    // One contextual document per entry. Grouping the entire book would
-    // invalidate every vector when a single entry changes.
-    await processor.addTexts(catalog.map(({ id, title, text }) => ({ id, metadata: id, content: title + '\n' + text })))
+    await processor.addTexts(catalog.map(({ id, title, text }) => ({ id, content: title + '\n' + text })))
     signal.throwIfAborted()
     const results = await processor.similaritySearchScoredBatch(queries.map(q => q.text))
     const scores = results.map(hits => new Map(hits.map(([entry, score]) => [entry.id, score])))
-    const normalize = (s: string) => s.normalize('NFKC').trim().toLowerCase()
-    const words = queries.map(q => normalize(q.text))
-    const rows = catalog.map(({ id, title }) => {
+    const messages = queries.map(q => ({ text: normalize(q.text), weight: q.weight }))
+    const rows = catalog.map(({ id, title, hasTitle }) => {
         const similarities = scores.map(group => group.get(id))
         if (scores.length !== queries.length || !similarities.every(Number.isFinite)) throw new Error('Invalid embedding')
         const similarity = similarities.reduce((sum, value, i) => sum + queries[i].weight * value, 0)
-        const name = normalize(title)
-        const titleMatch = preferTitle && !!name && words.some(text => text.includes(name))
-        return { id, title, similarity, similarities, titleMatch }
+        const bonus = preferTitle && hasTitle !== false ? aliasBonus(title, messages) : 0
+        return { id, title, similarity, similarities, aliasBonus: bonus, rankScore: similarity + bonus }
     })
-    rows.sort((a, b) => Number(b.titleMatch) - Number(a.titleMatch) || b.similarity - a.similarity)
+    rows.sort((a, b) => b.rankScore - a.rankScore)
     return {
         rows,
         report: {

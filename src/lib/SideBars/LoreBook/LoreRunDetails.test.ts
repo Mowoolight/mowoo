@@ -2,6 +2,36 @@ import { expect, it } from 'vitest'
 import { mount, tick, unmount } from 'svelte'
 import LoreRunDetails from './LoreRunDetails.svelte'
 
+it('sorts by Jev or raw cosine without mutating preselection order, keeping unevaluated rows last for Jev', async () => {
+    const target = document.createElement('div')
+    const rows = [
+        { id: 'l1', title: '노아', similarity: 0.7, aliasBonus: 0.12, rankScore: 0.82 },
+        { id: 'l2', title: '리오', similarity: 0.8, aliasBonus: 0, rankScore: 0.8 },
+        { id: 'l3', title: '마리', similarity: 0.6, aliasBonus: 0, rankScore: 0.6 }
+    ]
+    const details = mount(LoreRunDetails, { target, props: { stats: {
+        candidates: 3, threshold: 0.65, scores: { l1: 0, l3: 0.9 }, rows,
+        embedding: { model: 'voyage-4-large', cached: 3, fresh: 0, queries: [] }
+    } } })
+    try {
+        await tick()
+        const select = target.querySelector('select')
+        const change = async (value: string) => {
+            select.value = value
+            select.dispatchEvent(new Event('change', { bubbles: true }))
+            await tick()
+            return target.textContent.match(/l[123]/g)
+        }
+        expect(target.textContent).toContain('별칭 +0.120 · 사전 선별 0.820')
+        expect(await change('jev')).toEqual(['l3', 'l1', 'l2'])
+        expect(await change('embedding')).toEqual(['l2', 'l1', 'l3'])
+        expect(await change('rank')).toEqual(['l1', 'l2', 'l3'])
+        expect(rows.map(r => r.id)).toEqual(['l1', 'l2', 'l3'])
+    } finally {
+        await unmount(details)
+    }
+})
+
 it('distinguishes exclusions and filters the detailed log by title', async () => {
     const target = document.createElement('div')
     const details = mount(LoreRunDetails, { target, props: { stats: {

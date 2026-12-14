@@ -52,6 +52,21 @@ export interface Stats extends LoreDetails, Calls {
 }
 export const recentLore = writable(new Map<string, Stats>())
 
+export type LoreSort = 'rank' | 'jev' | 'embedding'
+
+export function loreResultRows(stats: Stats, filter: string, sort: LoreSort) {
+    const term = filter.trim().toLowerCase()
+    const items = (stats.rows ?? []).filter(r => r.title.toLowerCase().includes(term) || r.id === term)
+    // The original array is the order submitted for Jev evaluation. Keep ties
+    // in that order, and never treat an unevaluated candidate as score zero.
+    if (sort === 'jev' || (sort === 'rank' && !stats.embedding)) {
+        items.sort((a, b) => (stats.scores?.[b.id] ?? -1) - (stats.scores?.[a.id] ?? -1))
+    } else if (sort === 'embedding') {
+        items.sort((a, b) => (b.similarity ?? -2) - (a.similarity ?? -2))
+    }
+    return items
+}
+
 // Keep conditional entries in the original engine. In particular a lookup
 // must never bypass @@dont_activate, secondary keys or disabled (empty) keys.
 export function eligibleLore(entry: loreBook) {
@@ -117,7 +132,7 @@ export async function prepareLore(
         // Regex triggers belong only to keyword matching, never to the shared Jev/MCP catalog.
         const keys = entry.useRegex ? '' : entry.key.slice(0, 512)
         const title = (entry.comment?.trim() || keys || `lorebook ${index}`).slice(0, 160)
-        return [{ id: 'l' + index, title, keys, text }]
+        return [{ id: 'l' + index, title, keys, text, hasTitle: !!entry.comment?.trim() }]
     })
     if (!catalog.length || signal.aborted) return { candidates: 0 }
     const details: LoreDetails = {
@@ -162,7 +177,7 @@ export async function prepareLore(
     const timeout = setTimeout(abort, 30000)
     try {
         const result = await post<LoreRun>('prepare', {
-            jev: options.jev, mcp: options.mcp, entries: catalog,
+            jev: options.jev, mcp: options.mcp, entries: catalog.map(({ hasTitle, ...entry }) => entry),
             conversation, embeddingOrder: details.embedding ? details.rows.map(row => row.id) : undefined
         }, timer.signal)
         if (options.mcp && !result.scope) result.warning = [result.warning, 'MCP_UNAVAILABLE'].filter(Boolean).join(', ')
