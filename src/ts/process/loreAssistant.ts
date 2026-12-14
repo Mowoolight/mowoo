@@ -28,7 +28,7 @@ export const recentLore = writable(new Map<string, Stats>())
 // Keep conditional entries in the original engine. In particular a lookup
 // must never bypass @@dont_activate, secondary keys or disabled (empty) keys.
 export function eligibleLore(entry: loreBook) {
-    return !entry.alwaysActive && !!entry.key?.trim() && !entry.useRegex &&
+    return !entry.alwaysActive && !!entry.key?.trim() &&
         !(entry.selective && entry.secondkey?.trim()) &&
         (!entry.mode || entry.mode === 'normal' || entry.mode === 'multiple') &&
         !/^\s*@@/m.test(entry.content)
@@ -72,7 +72,10 @@ export async function prepareLore(
         if (!eligibleLore(entry)) return []
         const text = render(entry.content).trim()
         if (!text) return []
-        return [{ id: 'l' + index, title: (entry.comment || entry.key).slice(0, 160), keys: entry.key.slice(0, 512), text }]
+        // Regex triggers belong only to keyword matching, never to the shared Jev/MCP catalog.
+        const keys = entry.useRegex ? '' : entry.key.slice(0, 512)
+        const title = (entry.comment?.trim() || keys || `lorebook ${index}`).slice(0, 160)
+        return [{ id: 'l' + index, title, keys, text }]
     })
     if (!catalog.length || signal.aborted) return { candidates: 0 }
     const timer = new AbortController()

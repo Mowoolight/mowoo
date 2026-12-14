@@ -70,6 +70,38 @@ it('respects mandatory entries, ranks ordinary lore by relevance and keeps the s
         .toEqual(['유우카', '노아', '세미나'])
 })
 
+it('judges regex lore by title and content without exposing patterns as keys or fallback titles', async () => {
+    const noa = book('/노아/,/Noa/i', { useRegex: true, comment: '노아', content: '세미나의 서기' })
+    char.chats[0].localLore = [noa]
+    moduleLore[0] = book('/유우카/', { useRegex: true, comment: '', content: '회계 담당' })
+    const api = vi.fn(async (_url: string, _init: RequestInit) => Response.json({
+        scores: { l1: 0.1, l2: 0.95, l3: 0.2 }, scope: 'this-generation'
+    }))
+    vi.stubGlobal('fetch', api)
+    const { actives } = await loadLoreBookV3Prompt(assist({}))
+    expect(actives.map(item => item.source).sort()).toEqual(['고정', '노아'])
+    expect(JSON.parse(String(api.mock.calls[0][1].body)).entries).toEqual([
+        { id: 'l1', title: '유우카', keys: '유우카', text: '유우카 설정' },
+        { id: 'l2', title: '노아', keys: '', text: '세미나의 서기' },
+        { id: 'l3', title: 'lorebook 3', keys: '', text: '회계 담당' }
+    ])
+    expect(noa.key).toBe('/노아/,/Noa/i')
+})
+
+it('keeps regex triggers active in keyword mode, with MCP alone and on Jev failure', async () => {
+    char.globalLore[1] = book('/^유우카$/', { useRegex: true, comment: '회계', content: '회계 담당' })
+    const mcpOnly = assist({})
+    mcpOnly.options.jev = false
+    vi.stubGlobal('fetch', vi.fn()
+        .mockResolvedValueOnce(Response.json({ scope: 'mcp-only' }))
+        .mockResolvedValueOnce(Response.json({ scope: 'fallback', warning: 'HTTP_429' })))
+    for (const options of [undefined, mcpOnly, assist({})]) {
+        const { actives } = await loadLoreBookV3Prompt(options)
+        expect(actives.map(item => item.source).sort()).toEqual(['고정', '회계'])
+    }
+    expect(fetch).toHaveBeenCalledTimes(2)
+})
+
 it('falls back to keyword matching on a rejected Jev request', async () => {
     vi.stubGlobal('fetch', async () => Response.json({ warning: 'HTTP_429', scope: 'this-generation' }))
     const run: LoreRun = {}
@@ -80,7 +112,7 @@ it('falls back to keyword matching on a rejected Jev request', async () => {
 
 it('keeps disabled, conditional and structural entries out of the catalog', () => {
     for (const flags of [
-        { mode: 'folder' }, { mode: 'child' }, { key: '' }, { useRegex: true },
+        { mode: 'folder' }, { mode: 'child' }, { key: '' }, { useRegex: true, selective: true, secondkey: '/other/' },
         { selective: true, secondkey: 'other' }, { content: '@@dont_activate\nsecret' }
     ] as Partial<loreBook>[]) expect(eligibleLore(book('x', flags))).toBe(false)
 })

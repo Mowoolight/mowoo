@@ -85,6 +85,15 @@ describe('Lore MCP and Jev', () => {
         expect((await call('knowledge_read', { ...args, offset: 12000 })).items[0].text).toBe('끝')
         await api('release', { scope: other.scope })
     })
+    it('finds lore without literal keys by title or body and reads it by id', async () => {
+        const { scope } = await api('prepare', { mcp: true, entries: [{ ...entries[0], keys: '' }], conversation })
+        for (const query of ['노아', '서기']) {
+            const { items } = await call('knowledge_search', { scope, query })
+            expect(items).toEqual([{ id: 'l1', title: '노아', keys: '' }])
+        }
+        expect((await call('knowledge_read', { scope, ids: ['l1'] })).items[0].text).toBe('세미나의 서기')
+        await api('release', { scope })
+    })
     it('sends one shared state and returns only validated Jev probabilities', async () => {
         upstream.mockResolvedValue(new Response(JSON.stringify({ answers: { l1: { type: 'noul', noul: 0.91 } } })))
         const data = await api('prepare', { jev: true, entries, conversation })
