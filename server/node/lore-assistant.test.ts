@@ -137,6 +137,24 @@ describe('Lore MCP and Jev', () => {
             questions: { l1: { type: 'noul', instructions: { entry: entries[0] } } }
         })
     })
+    it('frames OOC continuations around the scene and judges each entry against both criteria', () => {
+        const scene = [
+            { role: 'char', text: '세미나의 서기가 노트를 펼쳤다. 그녀가 조용히 입을 열었다.' },
+            { role: 'user', text: '(OOC: 계속)' }
+        ]
+        const lore = [...entries, { id: 'l2', title: '도서관', keys: '', text: '서기가 지난주에 방문한 곳' }]
+        const { state, questions } = buildJudgment(lore, scene)
+        expect(state.conversation).toEqual(scene)
+        expect(state.roleplay.focus).toContain('preceding story')
+        expect(state.roleplay.references).toContain('pronouns')
+        for (const entry of lore) {
+            expect(questions[entry.id]).toMatchObject({
+                type: 'noul',
+                instructions: { question: expect.stringContaining('next passage'), entry },
+                criteria: { true: expect.stringContaining('directly implied'), false: expect.stringContaining('passing mention') }
+            })
+        }
+    })
     it('keeps unjudged entries searchable on failure without retrying', async () => {
         upstream.mockResolvedValue(new Response('too many', { status: 429 }))
         const data = await api('prepare', { jev: true, mcp: true, entries, conversation })
