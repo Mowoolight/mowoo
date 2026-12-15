@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { mount, tick, unmount } from 'svelte'
 import LoreRunDetails from './LoreRunDetails.svelte'
 
-it('sorts by Jev or raw cosine without mutating preselection order, keeping unevaluated rows last for Jev', async () => {
+it.each([undefined, 'perplexity/pplx-decider-v1.3:free'])('sorts by judgment or raw cosine for %s without mutating preselection order', async (openRouterModel) => {
     const target = document.createElement('div')
     const rows = [
         { id: 'l1', title: '노아', similarity: 0.7, aliasBonus: 0.12, rankScore: 0.82 },
@@ -10,12 +10,14 @@ it('sorts by Jev or raw cosine without mutating preselection order, keeping unev
         { id: 'l3', title: '마리', similarity: 0.6, aliasBonus: 0, rankScore: 0.6 }
     ]
     const details = mount(LoreRunDetails, { target, props: { stats: {
-        candidates: 3, threshold: 0.65, scores: { l1: 0, l3: 0.9 }, rows,
+        candidates: 3, threshold: 0.65, scores: { l1: 0, l3: 0.9 }, rows, openRouterModel,
         embedding: { model: 'voyage-4-large', cached: 3, fresh: 0, queries: [] }
     } } })
     try {
         await tick()
         const select = target.querySelector('select')
+        expect(select.textContent).toContain(openRouterModel ? 'OpenRouter 점수' : 'Jev 점수')
+        if (openRouterModel) expect(target.textContent).toContain(openRouterModel)
         const change = async (value: string) => {
             select.value = value
             select.dispatchEvent(new Event('change', { bubbles: true }))

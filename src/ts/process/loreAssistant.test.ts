@@ -74,6 +74,27 @@ it('does not call Jev in the original keyword mode', async () => {
     expect(fetch).not.toHaveBeenCalled()
 })
 
+it('only requests the selected OpenRouter model and keeps the shared relevance threshold and MCP behavior', async () => {
+    const api = vi.fn(async (_url: string, _init: RequestInit) => Response.json({
+        scores: { l1: 0.1, l2: 0.65, l3: 0.64 }, scope: 'scope'
+    }))
+    vi.stubGlobal('fetch', api)
+    const run: LoreRun = {}
+    const base = assist(run)
+    const options = { ...base.options, decisionProvider: 'openrouter' as const }
+    const { actives } = await loadLoreBookV3Prompt({ ...base, options })
+    expect(actives.map(item => item.source).sort()).toEqual(['고정', '노아'])
+    expect(run.openRouterModel).toBe('perplexity/pplx-decider-v1.3:free')
+    const request = (i: number) => JSON.parse(String(api.mock.calls[i][1].body))
+    expect(request(0)).toMatchObject({ jev: false, openRouterModel: run.openRouterModel, mcp: true })
+    const custom = { ...options, openRouterModel: 'liquid/d1-ultra', openRouterBudget: 28000 as const }
+    await loadLoreBookV3Prompt({ ...assist({}), options: custom })
+    expect(request(1)).toMatchObject({ jev: false, openRouterModel: 'liquid/d1-ultra', openRouterBudget: 28000 })
+    await loadLoreBookV3Prompt({ ...assist({}), options: { ...custom, jev: false } })
+    expect(request(2)).not.toHaveProperty('openRouterModel')
+    expect(request(2).conversation).toEqual([])
+})
+
 it('respects mandatory entries, ranks ordinary lore by relevance and keeps the shared token budget', async () => {
     const run: LoreRun = {}
     const api = vi.fn(async (_url: string, _init: RequestInit) => Response.json({

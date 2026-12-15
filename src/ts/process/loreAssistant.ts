@@ -2,20 +2,28 @@ import type { loreBook, Message } from '../storage/database.svelte'
 import { writable } from 'svelte/store'
 import { embeddingQueries, rankByEmbedding, type EmbeddingOptions, type EmbeddingReport, type RankedLore } from './loreEmbedding'
 
+export const freeDecider = 'perplexity/pplx-decider-v1.3:free'
+
 export interface LoreOptions extends EmbeddingOptions {
+    // Persisted before provider selection existed; still gates all model judgments.
     jev: boolean
+    decisionProvider?: 'jev' | 'openrouter'
+    openRouterModel?: string
+    openRouterBudget?: 28000 | 60000
     mcp: boolean
     threshold: number
 }
 
 export interface LoreStatus {
     hasKey: boolean
+    hasOpenRouterKey: boolean
     hasToken: boolean
     port: number
     token?: string
 }
 
 interface LoreDetails {
+    openRouterModel?: string
     rows?: RankedLore[]
     embedding?: EmbeddingReport
     fallback?: string
@@ -117,7 +125,7 @@ async function post<T>(route: string, body: unknown, signal?: AbortSignal): Prom
     return res.status === 204 ? undefined : res.json()
 }
 
-export function loreSettings(change: { key?: string, rotate?: boolean } = {}) {
+export function loreSettings(change: { key?: string, openRouterKey?: string, rotate?: boolean } = {}) {
     return post<LoreStatus>('settings', change)
 }
 
@@ -135,7 +143,9 @@ export async function prepareLore(
         return [{ id: 'l' + index, title, keys, text, hasTitle: !!entry.comment?.trim() }]
     })
     if (!catalog.length || signal.aborted) return { candidates: 0 }
+    const useRouter = options.jev && options.decisionProvider === 'openrouter'
     const details: LoreDetails = {
+        openRouterModel: useRouter ? options.openRouterModel ?? freeDecider : undefined,
         rows: catalog.map(({ id, title }) => ({ id, title })),
         threshold: options.jev ? options.threshold ?? 0.65 : undefined
     }
@@ -177,9 +187,13 @@ export async function prepareLore(
     const timeout = setTimeout(abort, 30000)
     try {
         const result = await post<LoreRun>('prepare', {
-            jev: options.jev, mcp: options.mcp, entries: catalog.map(({ hasTitle, ...entry }) => entry),
+            // Old servers must not send an OpenRouter request to TypeSafe.
+            jev: options.jev && !useRouter, openRouterModel: details.openRouterModel,
+            openRouterBudget: useRouter ? options.openRouterBudget : undefined,
+            mcp: options.mcp, entries: catalog.map(({ hasTitle, ...entry }) => entry),
             conversation, embeddingOrder: details.embedding ? details.rows.map(row => row.id) : undefined
         }, timer.signal)
+        if (useRouter && !result.scores && !result.warning) result.warning = 'OPENROUTER_UNAVAILABLE'
         if (options.mcp && !result.scope) result.warning = [result.warning, 'MCP_UNAVAILABLE'].filter(Boolean).join(', ')
         return { ...details, ...result, candidates: catalog.length, prepareMs: Math.round(performance.now() - started) }
     } catch (error) {

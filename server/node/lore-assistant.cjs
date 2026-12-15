@@ -88,8 +88,9 @@ function lookup(catalog, name, args) {
 
 // This is a target, not a claim to reproduce Jev's tokenizer. Estimate mixed
 // text cheaply on the phone, then calibrate using actual usage for this catalog.
-const JEV_TARGET = 60_000
-const QUESTION_BUDGET = 28_000 // leave room under the default 32k state + one question limit
+const JEV = { model: 'jev-latest', url: 'https://api.typesafe.ai/v1/systemone', target: 60_000, questionBudget: 28_000 }
+const OPENROUTER_URL = 'https://openrouter.ai/api/v1/decisions'
+const modelSlug = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(?::[a-z0-9_-]+)?$/i
 
 // Share the scene framing once; each Noul still judges a single entry.
 const ROLEPLAY_CONTEXT = {
@@ -105,8 +106,8 @@ function tokenUnits(value) {
     return Math.ceil(json.length / 4 + (Buffer.byteLength(json) - json.length) * 3 / 8)
 }
 
-function buildJudgment(entries, conversation, embeddingOrder, scale = 1) {
-    const request = { model: 'jev-latest', state: { roleplay: ROLEPLAY_CONTEXT, conversation }, questions: {} }
+function buildJudgment(entries, conversation, embeddingOrder, scale = 1, judge = JEV) {
+    const request = { model: judge.model, state: { roleplay: ROLEPLAY_CONTEXT, conversation }, questions: {} }
     let shared = tokenUnits(request)
     const candidates = entries.map(entry => {
         const question = {
@@ -126,12 +127,12 @@ function buildJudgment(entries, conversation, embeddingOrder, scale = 1) {
     // question cannot fit. Never remove the latest turn to force a judgment.
     const questionScale = Math.max(1, scale)
     const smallest = candidates.reduce((min, c) => Math.min(min, c.size), Infinity)
-    while (request.state.conversation.length > 1 && (shared + smallest) * questionScale > QUESTION_BUDGET) {
+    while (request.state.conversation.length > 1 && (shared + smallest) * questionScale > judge.questionBudget) {
         request.state.conversation = request.state.conversation.slice(1)
         shared = tokenUnits(request)
     }
     let units = shared
-    if (embeddingOrder || (shared + candidates.reduce((sum, c) => sum + c.size, 0)) * scale > JEV_TARGET) {
+    if (embeddingOrder || (shared + candidates.reduce((sum, c) => sum + c.size, 0)) * scale > judge.target) {
         const ids = embeddingOrder ?? rank(entries, terms(request.state.conversation.map(m => m.text).reverse().join(' ')).slice(0, 96))
             .map(({ entry }) => entry.id)
         const order = new Map(ids.map((id, i) => [id, i]))
@@ -139,23 +140,23 @@ function buildJudgment(entries, conversation, embeddingOrder, scale = 1) {
     }
     for (const { entry, question, size } of candidates) {
         // A cheap catalog average must not allow an unusually long individual question.
-        if ((shared + size) * questionScale > QUESTION_BUDGET || (units + size) * scale > JEV_TARGET) continue
+        if ((shared + size) * questionScale > judge.questionBudget || (units + size) * scale > judge.target) continue
         request.questions[entry.id] = question
         units += size
     }
     return request
 }
 
-async function judge(request, key, signal, fetchImpl) {
-    if (!key) throw new Error('NO_KEY')
+async function judge(request, { url, key }, signal, fetchImpl) {
+    if (!key) throw new Error(url === OPENROUTER_URL ? 'NO_OPENROUTER_KEY' : 'NO_KEY')
     const ids = Object.keys(request.questions)
     if (!ids.length) throw new Error('BUDGET')
-    const response = await fetchImpl('https://api.typesafe.ai/v1/systemone', {
+    const response = await fetchImpl(url, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
         body: JSON.stringify(request)
     })
-    if (response.status === 400 && /\bmax_tokens_exceeded\b/.test(await response.text())) {
+    if (response.status === 400 && /\b(max_tokens_exceeded|context_length_exceeded|maximum context length)\b/i.test(await response.text())) {
         throw new Error('MAX_TOKENS')
     }
     if (!response.ok) throw new Error('HTTP_' + response.status)
@@ -257,26 +258,32 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
     })
 
     route('settings', (req, res) => {
-        const { key, rotate } = req.body
+        const { key, openRouterKey, rotate } = req.body
         const next = { ...config }
-        if (key !== undefined) {
-            if (typeof key !== 'string' || key.length > 512 || /[^!-~]/.test(key)) return res.sendStatus(400)
-            next.key = key
+        for (const [name, value] of Object.entries({ key, openRouterKey })) {
+            if (value === undefined) continue
+            if (typeof value !== 'string' || value.length > 512 || /[^!-~]/.test(value)) return res.sendStatus(400)
+            next[name] = value
         }
         const token = rotate === true ? randomBytes(32).toString('hex') : undefined
         if (token) next.tokenHash = digest(token)
-        if (token || key !== undefined) {
+        if (token || key !== undefined || openRouterKey !== undefined) {
             fs.writeFileSync(file + '.tmp', JSON.stringify(next), { mode: 0o600 })
             fs.renameSync(file + '.tmp', file)
             config = next
             if (token) for (const scope of catalogs.keys()) clear(scope)
         }
-        res.json({ hasKey: !!config.key, hasToken: !!config.tokenHash, token, port: req.socket.localPort })
+        res.json({ hasKey: !!config.key, hasOpenRouterKey: !!config.openRouterKey,
+            hasToken: !!config.tokenHash, token, port: req.socket.localPort })
     })
 
     route('prepare', async (req, res) => {
-        const { entries, conversation, jev, mcp, embeddingOrder } = req.body
+        const { entries, conversation, jev, mcp, embeddingOrder, openRouterModel, openRouterBudget = 60_000 } = req.body
         if (!validInput(req.body)) return res.sendStatus(400)
+        // Never take an endpoint or credentials from the generation request.
+        const useRouter = openRouterModel !== undefined
+        if (useRouter && (jev === true || typeof openRouterModel !== 'string' || openRouterModel.length > 160 ||
+            !modelSlug.test(openRouterModel) || ![28_000, 60_000].includes(openRouterBudget))) return res.sendStatus(400)
         if (embeddingOrder !== undefined) {
             const ids = new Set(entries.map(entry => entry.id))
             if (!Array.isArray(embeddingOrder) || embeddingOrder.length !== ids.size ||
@@ -285,29 +292,33 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
         const bytes = Buffer.byteLength(JSON.stringify(entries))
         if (bytes > MAX_CATALOG) return res.sendStatus(413)
         const result = {}
-        if (jev === true) {
+        if (jev === true || useRouter) {
+            const provider = useRouter ? {
+                url: OPENROUTER_URL, model: openRouterModel, key: config.openRouterKey,
+                target: openRouterBudget, questionBudget: openRouterBudget
+            } : { ...JEV, key: config.key }
             const controller = new AbortController()
             const cancel = () => controller.abort()
             res.once('close', cancel)
             const timeout = setTimeout(cancel, 20000)
             const started = Date.now()
             try {
-                const book = digest(JSON.stringify(entries.map(entry => entry.title)))
+                const book = digest(JSON.stringify([provider.model, entries.map(entry => entry.title)]))
                 const scale = scales.get(book) ?? 1
-                let request = buildJudgment(entries, conversation, embeddingOrder, scale)
+                let request = buildJudgment(entries, conversation, embeddingOrder, scale, provider)
                 result.jevMessages = request.state.conversation.length
                 result.jevSkipped = conversation.length - result.jevMessages
-                const tokens = result.jevTokens = { target: JEV_TARGET, estimated: Math.ceil(tokenUnits(request) * scale) }
+                const tokens = result.jevTokens = { target: provider.target, estimated: Math.ceil(tokenUnits(request) * scale) }
                 let evaluation
                 try {
-                    evaluation = await judge(request, config.key, controller.signal, fetchImpl)
+                    evaluation = await judge(request, provider, controller.signal, fetchImpl)
                 } catch (error) {
                     if (error.message !== 'MAX_TOKENS' || controller.signal.aborted) throw error
                     request = smallerJudgment(request)
                     if (!Object.keys(request.questions).length) throw error
                     tokens.retried = true
                     tokens.estimated = Math.ceil(tokenUnits(request) * scale)
-                    evaluation = await judge(request, config.key, controller.signal, fetchImpl)
+                    evaluation = await judge(request, provider, controller.signal, fetchImpl)
                 }
                 result.scores = evaluation.scores
                 tokens.actual = evaluation.actual
@@ -319,7 +330,8 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
                     if (scales.size > 32) scales.delete(scales.keys().next().value)
                 }
             } catch (e) {
-                result.warning = /^(HTTP_\d{3}|MAX_TOKENS|NO_KEY|BUDGET|BAD_RESULT)$/.test(e.message) ? e.message : 'JEV_UNAVAILABLE'
+                result.warning = /^(HTTP_\d{3}|MAX_TOKENS|NO_KEY|NO_OPENROUTER_KEY|BUDGET|BAD_RESULT)$/.test(e.message)
+                    ? e.message : useRouter ? 'OPENROUTER_UNAVAILABLE' : 'JEV_UNAVAILABLE'
             } finally {
                 result.jevMs = Date.now() - started
                 clearTimeout(timeout)

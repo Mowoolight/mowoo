@@ -58,7 +58,7 @@ describe('Lore MCP and Jev', () => {
     })
     it('requires separate credentials and publishes exactly two read-only tools', async () => {
         expect((await fetch(base + '/api/lore/settings', { method: 'POST' })).status).toBe(401)
-        expect(await api('settings', {})).toEqual({ hasKey: true, hasToken: true, port: expect.any(Number) })
+        expect(await api('settings', {})).toEqual({ hasKey: true, hasOpenRouterKey: false, hasToken: true, port: expect.any(Number) })
         expect((await mcp({}, { authorization: 'Bearer wrong' })).status).toBe(401)
         expect((await mcp({}, { origin: 'https://example.org' })).status).toBe(403)
         const init = await (await mcp({ method: 'initialize', id: 1 })).json()
@@ -68,6 +68,60 @@ describe('Lore MCP and Jev', () => {
         expect(list.result.tools.map((t: any) => t.name)).toEqual(['knowledge_search', 'knowledge_read'])
         await api('settings', { rotate: true })
         expect((await mcp({ method: 'ping', id: 3 })).status).toBe(401)
+    })
+    it('keeps both keys private and separate and sends one Decisions request for all eligible questions', async () => {
+        const openRouterModel = 'perplexity/pplx-decider-v1.3:free'
+        const router = { openRouterModel, entries: [...entries, { ...entries[0], id: 'l2' }], conversation }
+        expect((await api('prepare', router)).warning).toBe('NO_OPENROUTER_KEY')
+        expect(upstream).not.toHaveBeenCalled()
+        const saved = await api('settings', { openRouterKey: 'test-or-key' })
+        expect(saved).toEqual({ hasKey: true, hasOpenRouterKey: true, hasToken: true, port: expect.any(Number) })
+        upstream.mockImplementation(async (_url, init) => answered(init.body, 712))
+        const result = await api('prepare', router)
+        expect(result).toMatchObject({ scores: { l1: 0.9, l2: 0.9 }, jevTokens: { target: 60000, actual: 712 } })
+        expect(upstream).toHaveBeenCalledOnce()
+        const [url, init] = upstream.mock.calls[0]
+        expect(url).toBe('https://openrouter.ai/api/v1/decisions')
+        expect(init.headers.Authorization).toBe('Bearer test-or-key')
+        expect(init.redirect).toBe('error')
+        expect(JSON.parse(init.body)).toMatchObject({
+            model: openRouterModel, state: { conversation, roleplay: { focus: expect.any(String) } },
+            questions: { l1: { type: 'noul', instructions: { entry: entries[0] } }, l2: { type: 'noul' } }
+        })
+        expect(init.body).not.toContain('test-or-key')
+        expect(JSON.stringify(result)).not.toContain('test-or-key')
+        expect((await api('settings', { openRouterKey: '' })).hasOpenRouterKey).toBe(false)
+        await api('prepare', { jev: true, entries, conversation })
+        expect(upstream.mock.calls[1][1].headers.Authorization).toBe('Bearer mock-key')
+        expect((await api('prepare', router)).warning).toBe('NO_OPENROUTER_KEY')
+        expect(upstream).toHaveBeenCalledTimes(2)
+    })
+    it('supports custom IDs and a smaller input budget, without paid failover on 429', async () => {
+        await api('settings', { openRouterKey: 'other', key: '' })
+        const openRouterModel = 'liquid/d1-ultra'
+        const data = { entries, conversation, mcp: true, openRouterModel, openRouterBudget: 28000 }
+        upstream.mockResolvedValueOnce(new Response('limit', { status: 429 }))
+        const result = await api('prepare', data)
+        expect(result).toMatchObject({ warning: 'HTTP_429', jevTokens: { target: 28000 } })
+        expect(result.scores).toBeUndefined()
+        expect(upstream).toHaveBeenCalledOnce()
+        expect(JSON.parse(upstream.mock.calls[0][1].body).model).toBe(openRouterModel)
+        expect((await call('knowledge_search', { scope: result.scope, query: '노아' })).total).toBe(1)
+        await api('release', { scope: result.scope })
+        expect((await api('prepare', { jev: true, entries, conversation })).warning).toBe('NO_KEY')
+        expect(upstream).toHaveBeenCalledOnce()
+    })
+    it('rejects ambiguous model choices, invalid IDs and arbitrary budgets before calling a provider', async () => {
+        await api('settings', { openRouterKey: 'other' })
+        for (const patch of [{ jev: true }, { openRouterModel: '' }, { openRouterModel: 'https://example.org' },
+            { openRouterModel: 123 }, { openRouterBudget: 1000000 }]) {
+            const res = await fetch(base + '/api/lore/prepare', {
+                method: 'POST', headers: { 'Content-Type': 'application/json', 'risu-auth': 'test' },
+                body: JSON.stringify({ entries, conversation, openRouterModel: 'liquid/d1-ultra', ...patch })
+            })
+            expect(res.status).toBe(400)
+        }
+        expect(upstream).not.toHaveBeenCalled()
     })
     it('isolates simultaneous generations, supports paging and revokes finished scopes', async () => {
         const { scope } = await api('prepare', { mcp: true, entries, conversation })

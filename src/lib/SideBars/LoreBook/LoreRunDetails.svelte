@@ -2,6 +2,7 @@
     import { loreResultRows, type LoreSort, type Stats } from 'src/ts/process/loreAssistant'
 
     let { stats }: { stats: Stats } = $props()
+    let judge = $derived(stats.openRouterModel ? 'OpenRouter' : 'Jev')
     let filter = $state('')
     let sort = $state<LoreSort>('rank')
     let limit = $state(20)
@@ -25,6 +26,9 @@
 <details class="mt-2 border-t border-darkborderc pt-2">
     <summary class="cursor-pointer font-semibold">상세 로그</summary>
     <div class="mt-2 flex flex-col gap-2 break-words text-textcolor2">
+        {#if stats.openRouterModel}
+            <div class="break-all">판단 모델 · {stats.openRouterModel}</div>
+        {/if}
         {#if stats.embedding}
             <div>{stats.embedding.model} · 캐시 {stats.embedding.cached}개 · 신규 {stats.embedding.fresh}개</div>
             <div>적용 가중치 · 최신순<br/>
@@ -36,9 +40,9 @@
         {#if stats.jevTokens}
             {@const usage = stats.jevTokens}
             {#if stats.jevMessages !== undefined}
-                <div>Jev 대화 · 최근 {stats.jevMessages}개{#if stats.jevSkipped}{' '}(토큰 한도로 이전 {stats.jevSkipped}개 제외){/if}</div>
+                <div>{judge} 대화 · 최근 {stats.jevMessages}개{#if stats.jevSkipped}{' '}(토큰 한도로 이전 {stats.jevSkipped}개 제외){/if}</div>
             {/if}
-            <div>Jev 입력 · 목표 {usage.target.toLocaleString('ko-KR')}토큰<br/>
+            <div>{judge} 입력 · 목표 {usage.target.toLocaleString('ko-KR')}토큰<br/>
                 예상 {usage.estimated.toLocaleString('ko-KR')} · 실제 {usage.actual?.toLocaleString('ko-KR') ?? '미확인'}
                 {#if usage.retried}<br/>입력 한도 초과로 후보를 줄여 1회 재시도{/if}
             </div>
@@ -46,7 +50,7 @@
         {#if stats.prepareMs !== undefined}
             <div>
                 {#if stats.embeddingMs !== undefined}임베딩 {stats.embeddingMs}ms · {/if}
-                {#if stats.jevMs !== undefined}Jev {stats.jevMs}ms · {/if}
+                {#if stats.jevMs !== undefined}{judge} {stats.jevMs}ms · {/if}
                 준비 합계 {stats.prepareMs + (stats.embeddingMs ?? 0)}ms
             </div>
         {/if}
@@ -63,13 +67,13 @@
             {/each}
         {/if}
         {#if stats.threshold !== undefined && stats.rows?.length}
-            <div class="font-semibold text-textcolor">후보별 결과 · Jev 기준 {stats.threshold.toFixed(2)}</div>
+            <div class="font-semibold text-textcolor">후보별 결과 · {judge} 기준 {stats.threshold.toFixed(2)}</div>
             {#if stats.embedding}
                 <label class="flex items-center gap-2">정렬
                     <select class="min-w-0 flex-1 rounded border border-darkborderc bg-darkbg p-2 text-textcolor"
                         value={sort} onchange={e => { sort = e.currentTarget.value as LoreSort; resetList() }}>
                         <option value="rank">사전 선별 순 (가산점 포함)</option>
-                        <option value="jev" disabled={!stats.scores}>Jev 점수 높은 순</option>
+                        <option value="jev" disabled={!stats.scores}>{judge} 점수 높은 순</option>
                         <option value="embedding">임베딩 점수 높은 순</option>
                     </select>
                 </label>
@@ -84,7 +88,7 @@
                             <strong class:text-green-400={selected.has(row.id)}>{reason(row.id)}</strong>
                         </div>
                         {#if row.similarity !== undefined}임베딩 {row.similarity.toFixed(3)} · {/if}
-                        Jev {stats.scores?.[row.id]?.toFixed(3) ?? '—'}
+                        {judge} {stats.scores?.[row.id]?.toFixed(3) ?? '—'}
                         {#if row.aliasBonus > 0}
                             <div>별칭 +{row.aliasBonus.toFixed(3)} · 사전 선별 {row.rankScore.toFixed(3)}</div>
                         {/if}

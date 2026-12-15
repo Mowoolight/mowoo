@@ -1,6 +1,6 @@
 <script lang="ts">
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
-    import { loreSettings, recentLore, type LoreOptions, type LoreStatus } from 'src/ts/process/loreAssistant'
+    import { freeDecider, loreSettings, recentLore, type LoreOptions, type LoreStatus } from 'src/ts/process/loreAssistant'
     import Check from '../../UI/GUI/CheckInput.svelte'
     import { defaultWeights, embeddingWeights } from 'src/ts/process/loreEmbedding'
     import LoreRunDetails from './LoreRunDetails.svelte'
@@ -10,9 +10,14 @@
     let last = $derived($recentLore.get(char?.chats?.[char.chatPage]?.id))
     let options: LoreOptions = $derived(DBState.db.loreAssistants?.[chaId] ?? { jev: false, mcp: false, threshold: 0.65 })
     let weights = $derived(embeddingWeights(options))
+    let router = $derived(options.decisionProvider === 'openrouter')
+    let model = $derived(options.openRouterModel ?? freeDecider)
+    let modelInput = $state('')
+    let modelError = $state('')
     let status = $state<LoreStatus>()
     let busy = $state(false)
     let key = $state('')
+    let openRouterKey = $state('')
     let message = $state('')
     let token = $state('')
     let opened = $state(false)
@@ -28,7 +33,18 @@
         update({ weights: next })
     }
 
-    async function configure(change: { key?: string, rotate?: boolean } = {}) {
+    function applyModel() {
+        const id = modelInput.trim()
+        if (id.length > 160 || !/^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(?::[a-z0-9_-]+)?$/i.test(id)) {
+            modelError = '제공자/모델 형식의 Decisions 모델 ID를 입력하세요.'
+            return
+        }
+        if (!id.endsWith(':free') && !confirm(id + ' 사용 시 크레딧이 차감될 수 있습니다. 적용할까요?')) return
+        update({ openRouterModel: id })
+        modelInput = modelError = ''
+    }
+
+    async function configure(change: { key?: string, openRouterKey?: string, rotate?: boolean } = {}) {
         if (busy) return
         busy = true
         message = ''
@@ -37,6 +53,10 @@
             if (change.key !== undefined) {
                 key = ''
                 message = status.hasKey ? 'Jev 키를 저장했어요.' : 'Jev 키를 삭제했어요.'
+            }
+            if (change.openRouterKey !== undefined) {
+                openRouterKey = ''
+                message = status.hasOpenRouterKey ? 'OpenRouter 키를 저장했어요.' : 'OpenRouter 키를 삭제했어요.'
             }
             if (status.token) token = status.token
         } catch {
@@ -51,16 +71,16 @@
     ontoggle={e => {
         opened = e.currentTarget.open
         if (opened && !status) void configure()
-        if (!opened) { token = ''; key = '' }
+        if (!opened) { token = key = openRouterKey = modelInput = modelError = '' }
     }}>
-    <summary class="cursor-pointer font-semibold">로어북 선별 · Jev / Yumi {options.jev || options.mcp ? ' · ON' : ''}</summary>
+    <summary class="cursor-pointer font-semibold">로어북 선별 · {router ? 'OpenRouter' : 'Jev'} / Yumi {options.jev || options.mcp ? ' · ON' : ''}</summary>
     <div class="mt-3 flex flex-col gap-3">
         <p class="text-textcolor2">이 봇의 모든 채팅에 적용합니다. 둘 다 끄면 기존 키워드 방식을 사용합니다.</p>
         {#if last}
             <div class="rounded border border-darkborderc p-2">
                 최근 실행 · 후보 {last.candidates}개
                 {#if last.evaluated !== undefined}
-                    <br/>Jev 평가 {last.evaluated}개 · 선별 {last.selected ?? 0}개
+                    <br/>{last.openRouterModel ? 'OpenRouter' : 'Jev'} 평가 {last.evaluated}개 · 선별 {last.selected ?? 0}개
                 {/if}
                 {#if last.searches !== undefined}
                     <br/>MCP 검색 {last.searches}회 · 읽기 {last.reads}회
@@ -72,9 +92,47 @@
                 {/key}
             </div>
         {/if}
-        <Check check={options.jev} onChange={jev => update({ jev })} name="Jev 관련성 판단" />
-        <p class="text-textcolor2">최근 8개 메시지 중 AI 응답과 마지막 유저 입력만 일반 로어북 후보의 본문과 함께 TypeSafe AI로 보냅니다. API 비용이 발생할 수 있습니다. 상시·조건부 항목은 기존 규칙을 따릅니다.</p>
+        <Check check={options.jev} onChange={jev => update({ jev })} name="모델로 관련성 판단" />
+        <p class="text-textcolor2">최근 8개 메시지 중 AI 응답과 마지막 유저 입력, 일반 로어 후보의 본문을 {router ? 'OpenRouter와 선택한 모델 제공자' : 'TypeSafe AI'}에 보냅니다. API 비용이 발생할 수 있습니다. 상시·조건부 항목은 기존 규칙을 따릅니다.</p>
         {#if options.jev}
+            <label>판단 제공자
+                <select class="mt-1 w-full rounded border border-darkborderc bg-darkbg p-2"
+                    value={options.decisionProvider ?? 'jev'}
+                    onchange={e => update({ decisionProvider: e.currentTarget.value === 'openrouter' ? 'openrouter' : 'jev' })}>
+                    <option value="jev">TypeSafe · Jev</option>
+                    <option value="openrouter">OpenRouter Decisions</option>
+                </select>
+            </label>
+            {#if router}
+                <div class="flex flex-col gap-2 rounded border border-darkborderc p-3">
+                    <div class="break-all">사용 모델 · {model}</div>
+                    {#if status && !status.hasOpenRouterKey}
+                        <p>아래 서버 공통 연결 설정에 OpenRouter 키를 저장하세요.</p>
+                    {/if}
+                    <label>다른 Decisions 모델 ID
+                        <input class="mt-1 w-full rounded border border-darkborderc bg-transparent p-2"
+                            placeholder="예: perplexity/pplx-decider-v1.2" autocomplete="off" spellcheck="false"
+                            bind:value={modelInput} oninput={() => modelError = ''} maxlength="160" />
+                    </label>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" disabled={!modelInput.trim()} onclick={applyModel}>모델 적용</button>
+                        <button type="button" disabled={model === freeDecider} onclick={() => {
+                            update({ openRouterModel: freeDecider })
+                            modelInput = modelError = ''
+                        }}>Decider 1.3 무료로 복원</button>
+                    </div>
+                    {#if modelError}<p role="alert">{modelError}</p>{/if}
+                    <p class="text-textcolor2">noul을 지원하는 판단 모델만 사용하세요. 실패하면 유료 모델로 전환하지 않고 키워드 방식으로 진행합니다.</p>
+                    <label>판단 입력 예산
+                        <select class="mt-1 w-full rounded border border-darkborderc bg-darkbg p-2"
+                            value={String(options.openRouterBudget ?? 60000)}
+                            onchange={e => update({ openRouterBudget: e.currentTarget.value === '28000' ? 28000 : 60000 })}>
+                            <option value="60000">60,000 토큰 (기본)</option>
+                            <option value="28000">28,000 토큰 (32K 모델용)</option>
+                        </select>
+                    </label>
+                </div>
+            {/if}
             <label>관련성 기준 {options.threshold.toFixed(2)}
                 <input class="w-full" type="range" min="0" max="1" step="0.01" value={options.threshold}
                     oninput={e => update({ threshold: e.currentTarget.valueAsNumber })} />
@@ -104,7 +162,7 @@
                     <Check check={options.excludeOoc !== false} onChange={excludeOoc => update({ excludeOoc })} name="검색에서 (OOC: …) 제외" />
                     <Check check={options.preferTitle !== false} onChange={preferTitle => update({ preferTitle })} name="제목·별칭 가산점" />
                     {#if options.preferTitle !== false}
-                        <p class="text-textcolor2">제목에서 이름과 다른 문자로 쓴 괄호 속 표기를 찾습니다. 전체 이름 +0.12, 개별 이름 +0.06 중 메시지별 최고점에 해당 가중치를 곱합니다. Jev 점수는 바뀌지 않습니다.</p>
+                        <p class="text-textcolor2">제목에서 이름과 다른 문자로 쓴 괄호 속 표기를 찾습니다. 전체 이름 +0.12, 개별 이름 +0.06 중 메시지별 최고점에 해당 가중치를 곱합니다. 판단 모델 점수는 바뀌지 않습니다.</p>
                     {/if}
                 </div>
             {/if}
@@ -125,6 +183,23 @@
                     }}>키 삭제</button>
                 {/if}
             </div>
+            {#if status.hasOpenRouterKey !== undefined}
+                <label>OpenRouter API Key · {status.hasOpenRouterKey ? '저장됨' : '미등록'}
+                    <input class="mt-1 w-full rounded border border-darkborderc bg-transparent p-2" type="password"
+                        autocomplete="off" placeholder="OpenRouter 키 입력 또는 교체" bind:value={openRouterKey} />
+                </label>
+                <div class="flex gap-2">
+                    <button type="button" disabled={busy || !openRouterKey.trim()}
+                        onclick={() => configure({ openRouterKey: openRouterKey.trim() })}>OpenRouter 키 저장</button>
+                    {#if status.hasOpenRouterKey}
+                        <button type="button" disabled={busy} onclick={() => {
+                            if (confirm('모든 봇이 사용하는 OpenRouter 키를 삭제할까요?')) void configure({ openRouterKey: '' })
+                        }}>키 삭제</button>
+                    {/if}
+                </div>
+            {:else if router}
+                <p>OpenRouter를 사용하려면 Node 서버도 업데이트하세요.</p>
+            {/if}
             <p>Yumi → 도구 → MCP 서버 추가<br/>streamable-http · Risu Fetch · Bearer</p>
             <input class="w-full rounded border border-darkborderc bg-transparent p-2" readonly aria-label="MCP URL"
                 value={'http://127.0.0.1:' + status.port + '/mcp/lorebook'} onclick={e => e.currentTarget.select()} />
