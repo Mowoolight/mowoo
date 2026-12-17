@@ -187,7 +187,7 @@ describe('Lore MCP and Jev', () => {
         expect(url).toBe('https://api.typesafe.ai/v1/systemone')
         expect(init.headers.Authorization).toBe('Bearer mock-key')
         expect(JSON.parse(init.body)).toMatchObject({
-            model: 'jev-latest', state: { conversation },
+            model: 'jev-preview', state: { conversation },
             questions: { l1: { type: 'noul', instructions: { entry: entries[0] } } }
         })
     })

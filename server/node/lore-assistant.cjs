@@ -88,7 +88,7 @@ function lookup(catalog, name, args) {
 
 // This is a target, not a claim to reproduce Jev's tokenizer. Estimate mixed
 // text cheaply on the phone, then calibrate using actual usage for this catalog.
-const JEV = { model: 'jev-latest', url: 'https://api.typesafe.ai/v1/systemone', target: 60_000, questionBudget: 28_000 }
+const JEV = { model: 'jev-preview', url: 'https://api.typesafe.ai/v1/systemone', target: 60_000, questionBudget: 28_000 }
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/decisions'
 const modelSlug = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(?::[a-z0-9_-]+)?$/i
 
