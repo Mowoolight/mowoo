@@ -14,6 +14,38 @@ vi.mock('src/ts/stores.svelte', () => ({
     DBState: { db },
     selectedCharID: { subscribe: (run: (id: number) => void) => { run(0); return () => {} } }
 }))
+vi.mock('src/ts/globalApi.svelte', () => ({ forageStorage: { createAuth: async () => 'app-auth' } }))
+
+it('saves Vertex credentials only through server settings and clears the input', async () => {
+    const target = document.createElement('div')
+    const before = db.loreAssistants.bot
+    db.loreAssistants.bot = { ...before, decisionProvider: 'vertex' }
+    const api = vi.fn().mockResolvedValueOnce(Response.json({ vertexProject: null, port: 6001 }))
+        .mockResolvedValueOnce(Response.json({ vertexProject: 'test-project', port: 6001 }))
+    vi.stubGlobal('fetch', api)
+    const settings = mount(LoreAssistantSettings, { target, props: { chaId: 'bot' } })
+    try {
+        const details = target.querySelector('details')
+        details.open = true
+        details.dispatchEvent(new Event('toggle'))
+        await vi.waitFor(() => expect(target.textContent).toContain('Vertex 계정 저장'))
+        expect(target.querySelector('select').value).toBe('vertex')
+        const input = target.querySelector<HTMLInputElement>('input[aria-label="Vertex 서비스 계정 JSON"]')
+        input.value = '{"private_key":"test-secret"}'
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        await tick()
+        Array.from(target.querySelectorAll('button')).find(b => b.textContent.includes('Vertex 계정 저장')).click()
+        await vi.waitFor(() => expect(target.textContent).toContain('test-project'))
+        expect(input.value).toBe('')
+        expect(api.mock.calls[1][0]).toBe('/api/lore/settings')
+        expect(JSON.parse(api.mock.calls[1][1].body).vertexServiceAccount).toContain('test-secret')
+        expect(JSON.stringify(db)).not.toContain('test-secret')
+    } finally {
+        await unmount(settings)
+        db.loreAssistants.bot = before
+        vi.unstubAllGlobals()
+    }
+})
 
 it('keeps old bots on Jev and requires explicit confirmation to switch the free Decider to a paid model', async () => {
     const target = document.createElement('div')

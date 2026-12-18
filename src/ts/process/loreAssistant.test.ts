@@ -95,6 +95,21 @@ it('only requests the selected OpenRouter model and keeps the shared relevance t
     expect(request(2).conversation).toEqual([])
 })
 
+it('routes Vertex exclusively even with a saved OpenRouter model and handles older servers', async () => {
+    const api = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ scope: 'scope' }))
+    vi.stubGlobal('fetch', api)
+    const run: LoreRun = {}
+    const base = assist(run)
+    const options = { ...base.options, decisionProvider: 'vertex' as const, openRouterModel: 'liquid/d1-ultra' }
+    await loadLoreBookV3Prompt({ ...base, options })
+    const body = JSON.parse(String(api.mock.calls[0][1].body))
+    expect(body).toMatchObject({ jev: false, vertex: true, mcp: true })
+    expect(body).not.toHaveProperty('openRouterModel')
+    expect(run).toMatchObject({ vertex: true, warning: 'VERTEX_UNAVAILABLE', scope: 'scope' })
+    await loadLoreBookV3Prompt({ ...assist({}), options: { ...options, jev: false } })
+    expect(JSON.parse(String(api.mock.calls[1][1].body))).toMatchObject({ vertex: false, jev: false, conversation: [] })
+})
+
 it('respects mandatory entries, ranks ordinary lore by relevance and keeps the shared token budget', async () => {
     const run: LoreRun = {}
     const api = vi.fn(async (_url: string, _init: RequestInit) => Response.json({

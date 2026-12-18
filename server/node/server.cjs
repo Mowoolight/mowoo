@@ -4311,7 +4311,7 @@ app.post('/api/crypto', async (req, res) => {
 // forwards the SA JSON here and the server signs + exchanges it. Google's token
 // response is forwarded verbatim so the client maps statuses unchanged.
 // Never log the SA JSON / private key / assertion / OAuth body.
-const GOOGLE_OAUTH_TOKEN_URI = 'https://oauth2.googleapis.com/token'
+const { GOOGLE_OAUTH_TOKEN_URI, signAssertion, exchangeAssertion } = require('./google-service-account.cjs')
 app.post('/api/model-preset/google-service-account/token', async (req, res) => {
     if (!await checkAuth(req, res)) return
     try {
@@ -4332,7 +4332,6 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
         }
         const clientEmail = sa && sa.client_email
         const privateKey = sa && sa.private_key
-        const kid = sa && sa.private_key_id
         const tokenUri = (sa && typeof sa.token_uri === 'string' && sa.token_uri.length > 0)
             ? sa.token_uri
             : GOOGLE_OAUTH_TOKEN_URI
@@ -4345,38 +4344,17 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
             res.status(400).send({ error: 'unsupported token_uri' })
             return
         }
-        const nowSec = Math.floor(Date.now() / 1000)
-        const header = { alg: 'RS256', typ: 'JWT' }
-        if (typeof kid === 'string' && kid.length > 0) header.kid = kid
-        const payload = { iss: clientEmail, scope, aud: tokenUri, iat: nowSec, exp: nowSec + 3600 }
-        const signingInput =
-            `${Buffer.from(JSON.stringify(header)).toString('base64url')}.` +
-            `${Buffer.from(JSON.stringify(payload)).toString('base64url')}`
-        let signature
+        let assertion
         try {
-            const signer = nodeCrypto.createSign('RSA-SHA256')
-            signer.update(signingInput)
-            signer.end()
-            signature = signer.sign(privateKey).toString('base64url')
+            assertion = signAssertion(sa, scope)
         } catch {
             res.status(400).send({ error: 'failed to sign with the provided private key' })
             return
         }
-        const assertion = `${signingInput}.${signature}`
 
         let googleRes
         try {
-            googleRes = await fetch(tokenUri, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    Accept: 'application/json',
-                },
-                body: new URLSearchParams({
-                    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-                    assertion,
-                }).toString(),
-            })
+            googleRes = await exchangeAssertion(assertion)
         } catch {
             res.status(502).send({ error: 'OAuth token endpoint unreachable' })
             return

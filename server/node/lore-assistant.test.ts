@@ -4,10 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Server } from 'node:http'
 import { createRequire } from 'node:module'
+import { generateKeyPairSync, verify } from 'node:crypto'
 
 const require = createRequire(import.meta.url)
 const { registerLore, buildJudgment } = require('./lore-assistant.cjs')
 const express = require('express')
+const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 })
+const account = {
+    type: 'service_account', project_id: 'test-project', client_email: 'lore@test-project.iam.gserviceaccount.com',
+    private_key: rsa.privateKey.export({ format: 'pem', type: 'pkcs8' }), private_key_id: 'test-id'
+}
 const entries = [{ id: 'l1', title: '노아', keys: '밀레니엄', text: '세미나의 서기' }]
 const conversation = [{ role: 'user', text: '세미나실에 들어간다' }]
 const answered = (body: string, input_tokens: number) => Response.json({
@@ -58,7 +64,7 @@ describe('Lore MCP and Jev', () => {
     })
     it('requires separate credentials and publishes exactly two read-only tools', async () => {
         expect((await fetch(base + '/api/lore/settings', { method: 'POST' })).status).toBe(401)
-        expect(await api('settings', {})).toEqual({ hasKey: true, hasOpenRouterKey: false, hasToken: true, port: expect.any(Number) })
+        expect(await api('settings', {})).toEqual({ hasKey: true, hasOpenRouterKey: false, vertexProject: null, hasToken: true, port: expect.any(Number) })
         expect((await mcp({}, { authorization: 'Bearer wrong' })).status).toBe(401)
         expect((await mcp({}, { origin: 'https://example.org' })).status).toBe(403)
         const init = await (await mcp({ method: 'initialize', id: 1 })).json()
@@ -75,7 +81,7 @@ describe('Lore MCP and Jev', () => {
         expect((await api('prepare', router)).warning).toBe('NO_OPENROUTER_KEY')
         expect(upstream).not.toHaveBeenCalled()
         const saved = await api('settings', { openRouterKey: 'test-or-key' })
-        expect(saved).toEqual({ hasKey: true, hasOpenRouterKey: true, hasToken: true, port: expect.any(Number) })
+        expect(saved).toEqual({ hasKey: true, hasOpenRouterKey: true, vertexProject: null, hasToken: true, port: expect.any(Number) })
         upstream.mockImplementation(async (_url, init) => answered(init.body, 712))
         const result = await api('prepare', router)
         expect(result).toMatchObject({ scores: { l1: 0.9, l2: 0.9 }, jevTokens: { target: 60000, actual: 712 } })
@@ -96,6 +102,71 @@ describe('Lore MCP and Jev', () => {
         expect((await api('prepare', router)).warning).toBe('NO_OPENROUTER_KEY')
         expect(upstream).toHaveBeenCalledTimes(2)
     })
+    it('uses a signed Google assertion and batches Vertex questions, scoring probability not confidence', async () => {
+        const data = { vertex: true, conversation, entries: [...entries, { ...entries[0], id: 'l2' }] }
+        expect((await api('prepare', data)).warning).toBe('NO_VERTEX_ACCOUNT')
+        expect(upstream).not.toHaveBeenCalled()
+        const status = await api('settings', { vertexServiceAccount: JSON.stringify(account) })
+        expect(status).toEqual({ vertexProject: 'test-project', hasKey: true, hasOpenRouterKey: false, hasToken: true, port: expect.any(Number) })
+        upstream.mockResolvedValueOnce(Response.json({ access_token: 'google-token', expires_in: 3600 }))
+            .mockImplementation(async () => Response.json({
+                answers: { l1: { type: 'noul', noul: 0.05, confidence: 0.95 }, l2: { type: 'noul', noul: 0.83, confidence: 0.83 } },
+                usage: { total_input_tokens: 456 }
+            }))
+        const result = await api('prepare', data)
+        expect(result).toMatchObject({ scores: { l1: 0.05, l2: 0.83 }, jevTokens: { target: 60000, actual: 456 } })
+        const [authUrl, auth] = upstream.mock.calls[0]
+        expect(authUrl).toBe('https://oauth2.googleapis.com/token')
+        expect(auth.redirect).toBe('error')
+        const [header, claims, signature] = new URLSearchParams(auth.body).get('assertion')!.split('.')
+        expect(verify('RSA-SHA256', Buffer.from(header + '.' + claims), rsa.publicKey, Buffer.from(signature, 'base64url'))).toBe(true)
+        expect(JSON.parse(Buffer.from(claims, 'base64url').toString())).toMatchObject({
+            iss: account.client_email, aud: authUrl, scope: 'https://www.googleapis.com/auth/cloud-platform'
+        })
+        const [url, init] = upstream.mock.calls[1]
+        expect(url).toBe('https://aiplatform.googleapis.com/v1beta1/projects/test-project/locations/global/decisions')
+        expect(init.headers.Authorization).toBe('Bearer google-token')
+        expect(init.redirect).toBe('error')
+        const body = JSON.parse(init.body)
+        expect(body.model).toBe('gemini-decision-2')
+        expect(body.state).toBeUndefined()
+        expect(JSON.parse(body.input)).toMatchObject({ conversation })
+        expect(body.questions).toMatchObject({
+            l1: { type: 'noul', instructions: expect.stringContaining('세미나의 서기'),
+                criteria: { true_description: expect.any(String), false_description: expect.any(String) } },
+            l2: { type: 'noul' }
+        })
+        expect(init.body).not.toContain('PRIVATE KEY')
+        expect(JSON.stringify(result)).not.toContain('google-token')
+        await api('prepare', data)
+        expect(upstream).toHaveBeenCalledTimes(3)
+        expect((await api('settings', { vertexServiceAccount: '' })).vertexProject).toBeNull()
+        expect((await api('prepare', data)).warning).toBe('NO_VERTEX_ACCOUNT')
+        expect(upstream).toHaveBeenCalledTimes(3)
+    })
+    it('rejects malformed accounts and untrusted destinations; keeps MCP available on blocked input or OAuth failure', async () => {
+        for (const patch of [{ token_uri: 'https://example.org' }, { project_id: '../projects/another' }, { private_key: 'wrong' }]) {
+            const res = await fetch(base + '/api/lore/settings', {
+                method: 'POST', headers: { 'Content-Type': 'application/json', 'risu-auth': 'test' },
+                body: JSON.stringify({ vertexServiceAccount: JSON.stringify({ ...account, ...patch }) })
+            })
+            expect(res.status).toBe(400)
+        }
+        const data = { vertex: true, mcp: true, conversation, entries }
+        await api('settings', { vertexServiceAccount: JSON.stringify(account) })
+        upstream.mockResolvedValueOnce(new Response('invalid_grant', { status: 400 }))
+            .mockResolvedValueOnce(Response.json({ access_token: 'test', expires_in: 3600 }))
+            .mockResolvedValueOnce(Response.json({ prompt_feedback: { block_reason: 'safety' } }))
+            .mockResolvedValueOnce(new Response('', { status: 429 }))
+        for (const warning of ['VERTEX_AUTH_FAILED', 'VERTEX_BLOCKED', 'HTTP_429']) {
+            const result = await api('prepare', data)
+            expect(result.warning).toBe(warning)
+            expect(result.scores).toBeUndefined()
+            expect(result.scope).toBeTruthy()
+            await api('release', { scope: result.scope })
+        }
+        expect(upstream).toHaveBeenCalledTimes(4)
+    })
     it('supports custom IDs and a smaller input budget, without paid failover on 429', async () => {
         await api('settings', { openRouterKey: 'other', key: '' })
         const openRouterModel = 'liquid/d1-ultra'
@@ -113,7 +184,7 @@ describe('Lore MCP and Jev', () => {
     })
     it('rejects ambiguous model choices, invalid IDs and arbitrary budgets before calling a provider', async () => {
         await api('settings', { openRouterKey: 'other' })
-        for (const patch of [{ jev: true }, { openRouterModel: '' }, { openRouterModel: 'https://example.org' },
+        for (const patch of [{ jev: true }, { vertex: true }, { openRouterModel: '' }, { openRouterModel: 'https://example.org' },
             { openRouterModel: 123 }, { openRouterBudget: 1000000 }]) {
             const res = await fetch(base + '/api/lore/prepare', {
                 method: 'POST', headers: { 'Content-Type': 'application/json', 'risu-auth': 'test' },

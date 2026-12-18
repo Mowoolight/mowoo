@@ -1,8 +1,8 @@
 <script lang="ts">
-    import { loreResultRows, type LoreSort, type Stats } from 'src/ts/process/loreAssistant'
+    import { judgeName, loreResultRows, type LoreSort, type Stats } from 'src/ts/process/loreAssistant'
 
     let { stats }: { stats: Stats } = $props()
-    let judge = $derived(stats.openRouterModel ? 'OpenRouter' : 'Jev')
+    let judge = $derived(judgeName(stats))
     let filter = $state('')
     let sort = $state<LoreSort>('rank')
     let limit = $state(20)
@@ -26,7 +26,9 @@
 <details class="mt-2 border-t border-darkborderc pt-2">
     <summary class="cursor-pointer font-semibold">상세 로그</summary>
     <div class="mt-2 flex flex-col gap-2 break-words text-textcolor2">
-        {#if stats.openRouterModel}
+        {#if stats.vertex}
+            <div>판단 모델 · Vertex AI / gemini-decision-2</div>
+        {:else if stats.openRouterModel}
             <div class="break-all">판단 모델 · {stats.openRouterModel}</div>
         {/if}
         {#if stats.embedding}

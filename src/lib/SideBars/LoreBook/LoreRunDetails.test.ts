@@ -34,10 +34,10 @@ it.each([undefined, 'perplexity/pplx-decider-v1.3:free'])('sorts by judgment or 
     }
 })
 
-it('distinguishes exclusions and filters the detailed log by title', async () => {
+it('distinguishes exclusions and filters the detailed Vertex log by title', async () => {
     const target = document.createElement('div')
     const details = mount(LoreRunDetails, { target, props: { stats: {
-        candidates: 4, threshold: 0.65, selectedIds: ['l1'], budgetExcluded: ['l2'],
+        vertex: true, candidates: 4, threshold: 0.65, selectedIds: ['l1'], budgetExcluded: ['l2'],
         jevMessages: 6, jevSkipped: 2,
         jevTokens: { target: 60000, estimated: 39210, actual: 38111, retried: true },
         scores: { l1: 0.98, l2: 0.74, l3: 0.03 },
@@ -46,6 +46,8 @@ it('distinguishes exclusions and filters the detailed log by title', async () =>
     } } })
     try {
         await tick()
+        expect(target.textContent).toContain('Vertex AI / gemini-decision-2')
+        expect(target.textContent).toContain('Gemini Decision 2 기준 0.65')
         expect(target.textContent).toContain('읽기 · 노아')
         expect(target.textContent).toContain('목표 60,000토큰')
         expect(target.textContent).toContain('최근 6개 (토큰 한도로 이전 2개 제외)')

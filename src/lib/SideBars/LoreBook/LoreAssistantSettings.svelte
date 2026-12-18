@@ -1,6 +1,6 @@
 <script lang="ts">
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
-    import { freeDecider, loreSettings, recentLore, type LoreOptions, type LoreStatus } from 'src/ts/process/loreAssistant'
+    import { freeDecider, judgeName, loreSettings, recentLore, type LoreOptions, type LoreStatus } from 'src/ts/process/loreAssistant'
     import Check from '../../UI/GUI/CheckInput.svelte'
     import { defaultWeights, embeddingWeights } from 'src/ts/process/loreEmbedding'
     import LoreRunDetails from './LoreRunDetails.svelte'
@@ -11,6 +11,7 @@
     let options: LoreOptions = $derived(DBState.db.loreAssistants?.[chaId] ?? { jev: false, mcp: false, threshold: 0.65 })
     let weights = $derived(embeddingWeights(options))
     let router = $derived(options.decisionProvider === 'openrouter')
+    let vertex = $derived(options.decisionProvider === 'vertex')
     let model = $derived(options.openRouterModel ?? freeDecider)
     let modelInput = $state('')
     let modelError = $state('')
@@ -18,6 +19,7 @@
     let busy = $state(false)
     let key = $state('')
     let openRouterKey = $state('')
+    let vertexJson = $state('')
     let message = $state('')
     let token = $state('')
     let opened = $state(false)
@@ -44,7 +46,24 @@
         modelInput = modelError = ''
     }
 
-    async function configure(change: { key?: string, openRouterKey?: string, rotate?: boolean } = {}) {
+    async function loadAccount(input: HTMLInputElement) {
+        const file = input.files?.[0]
+        input.value = ''
+        if (!file) return
+        vertexJson = ''
+        if (file.size > 16384) {
+            message = '16KB 이하의 서비스 계정 JSON 파일을 선택하세요.'
+            return
+        }
+        try {
+            const contents = await file.text()
+            if (opened) vertexJson = contents.trim()
+        } catch {
+            message = '서비스 계정 파일을 읽을 수 없어요.'
+        }
+    }
+
+    async function configure(change: Parameters<typeof loreSettings>[0] = {}) {
         if (busy) return
         busy = true
         message = ''
@@ -58,9 +77,15 @@
                 openRouterKey = ''
                 message = status.hasOpenRouterKey ? 'OpenRouter 키를 저장했어요.' : 'OpenRouter 키를 삭제했어요.'
             }
+            if (change.vertexServiceAccount !== undefined) {
+                vertexJson = ''
+                message = status.vertexProject ? 'Vertex 서비스 계정을 저장했어요.' : 'Vertex 서비스 계정을 삭제했어요.'
+            }
             if (status.token) token = status.token
-        } catch {
-            message = '서버 설정을 확인하지 못했어요. 로그인과 서버 버전을 확인하세요.'
+        } catch (error) {
+            message = change.vertexServiceAccount && error instanceof Error && error.message === 'HTTP 400'
+                ? '올바른 Google Cloud 서비스 계정 키 JSON인지 확인하세요.'
+                : '서버 설정을 확인하지 못했어요. 로그인과 서버 버전을 확인하세요.'
         } finally {
             busy = false
         }
@@ -71,16 +96,16 @@
     ontoggle={e => {
         opened = e.currentTarget.open
         if (opened && !status) void configure()
-        if (!opened) { token = key = openRouterKey = modelInput = modelError = '' }
+        if (!opened) { token = key = openRouterKey = vertexJson = modelInput = modelError = '' }
     }}>
-    <summary class="cursor-pointer font-semibold">로어북 선별 · {router ? 'OpenRouter' : 'Jev'} / Yumi {options.jev || options.mcp ? ' · ON' : ''}</summary>
+    <summary class="cursor-pointer font-semibold">로어북 선별 · {vertex ? 'Gemini Decision 2' : router ? 'OpenRouter' : 'Jev'} / Yumi {options.jev || options.mcp ? ' · ON' : ''}</summary>
     <div class="mt-3 flex flex-col gap-3">
         <p class="text-textcolor2">이 봇의 모든 채팅에 적용합니다. 둘 다 끄면 기존 키워드 방식을 사용합니다.</p>
         {#if last}
             <div class="rounded border border-darkborderc p-2">
                 최근 실행 · 후보 {last.candidates}개
                 {#if last.evaluated !== undefined}
-                    <br/>{last.openRouterModel ? 'OpenRouter' : 'Jev'} 평가 {last.evaluated}개 · 선별 {last.selected ?? 0}개
+                    <br/>{judgeName(last)} 평가 {last.evaluated}개 · 선별 {last.selected ?? 0}개
                 {/if}
                 {#if last.searches !== undefined}
                     <br/>MCP 검색 {last.searches}회 · 읽기 {last.reads}회
@@ -93,17 +118,26 @@
             </div>
         {/if}
         <Check check={options.jev} onChange={jev => update({ jev })} name="모델로 관련성 판단" />
-        <p class="text-textcolor2">최근 8개 메시지 중 AI 응답과 마지막 유저 입력, 일반 로어 후보의 본문을 {router ? 'OpenRouter와 선택한 모델 제공자' : 'TypeSafe AI'}에 보냅니다. API 비용이 발생할 수 있습니다. 상시·조건부 항목은 기존 규칙을 따릅니다.</p>
+        <p class="text-textcolor2">최근 8개 메시지 중 AI 응답과 마지막 유저 입력, 일반 로어 후보의 본문을 {vertex ? 'Google Cloud Vertex AI' : router ? 'OpenRouter와 선택한 모델 제공자' : 'TypeSafe AI'}에 보냅니다. API 비용이 발생할 수 있습니다. 상시·조건부 항목은 기존 규칙을 따릅니다.</p>
         {#if options.jev}
             <label>판단 제공자
                 <select class="mt-1 w-full rounded border border-darkborderc bg-darkbg p-2"
                     value={options.decisionProvider ?? 'jev'}
-                    onchange={e => update({ decisionProvider: e.currentTarget.value === 'openrouter' ? 'openrouter' : 'jev' })}>
+                    onchange={e => update({ decisionProvider: e.currentTarget.value as LoreOptions['decisionProvider'] })}>
                     <option value="jev">TypeSafe · Jev</option>
                     <option value="openrouter">OpenRouter Decisions</option>
+                    <option value="vertex">Vertex AI · Gemini Decision 2</option>
                 </select>
             </label>
-            {#if router}
+            {#if vertex}
+                <p class="text-textcolor2">gemini-decision-2 · global · 입력 목표 60,000토큰<br/>
+                    Google Cloud 프로젝트에 과금됩니다. 판단 실패 시 키워드 방식으로 진행합니다.</p>
+                {#if status && status.vertexProject === undefined}
+                    <p>Vertex AI를 사용하려면 Node 서버도 업데이트하세요.</p>
+                {:else if status && !status.vertexProject}
+                    <p>아래 서버 공통 연결 설정에 서비스 계정 JSON을 등록하세요.</p>
+                {/if}
+            {:else if router}
                 <div class="flex flex-col gap-2 rounded border border-darkborderc p-3">
                     <div class="break-all">사용 모델 · {model}</div>
                     {#if status && !status.hasOpenRouterKey}
@@ -199,6 +233,29 @@
                 </div>
             {:else if router}
                 <p>OpenRouter를 사용하려면 Node 서버도 업데이트하세요.</p>
+            {/if}
+            {#if status.vertexProject !== undefined && (vertex || status.vertexProject)}
+                <div class="flex flex-col gap-2 rounded border border-darkborderc p-3">
+                    <div class="break-all">Vertex AI · {status.vertexProject ?? '미등록'}</div>
+                    <p class="text-textcolor2">Vertex AI API를 켠 프로젝트의 서비스 계정 키를 선택하거나 붙여넣으세요. 비공개 키가 이 서버의 저장 폴더에 평문으로 저장됩니다.</p>
+                    <input type="file" accept=".json,application/json" class="w-full" aria-label="서비스 계정 JSON 파일"
+                        disabled={busy} onchange={e => loadAccount(e.currentTarget)} />
+                    <input type="password" class="w-full rounded border border-darkborderc bg-transparent p-2"
+                        aria-label="Vertex 서비스 계정 JSON" placeholder="또는 JSON 전체 붙여넣기"
+                        autocomplete="off" disabled={busy} bind:value={vertexJson} />
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" disabled={busy || !vertexJson.trim()} onclick={() => {
+                            if (!status.vertexProject || confirm('모든 봇이 사용하는 Vertex 서비스 계정을 교체할까요?'))
+                                void configure({ vertexServiceAccount: vertexJson.trim() })
+                        }}>Vertex 계정 저장</button>
+                        {#if status.vertexProject}
+                            <button type="button" disabled={busy} onclick={() => {
+                                if (confirm('모든 봇이 사용하는 Vertex 서비스 계정을 서버에서 삭제할까요?'))
+                                    void configure({ vertexServiceAccount: '' })
+                            }}>계정 삭제</button>
+                        {/if}
+                    </div>
+                </div>
             {/if}
             <p>Yumi → 도구 → MCP 서버 추가<br/>streamable-http · Risu Fetch · Bearer</p>
             <input class="w-full rounded border border-darkborderc bg-transparent p-2" readonly aria-label="MCP URL"

@@ -2,7 +2,8 @@
 
 // The Yumi MCP client does not attach a PocketRisu chat ID. Never guess a
 // "current" chat: require the short-lived scope from this generation's prompt.
-const { randomBytes, createHash, timingSafeEqual } = require('node:crypto')
+const { randomBytes, createHash, timingSafeEqual, createPrivateKey } = require('node:crypto')
+const { GOOGLE_OAUTH_TOKEN_URI, signAssertion, exchangeAssertion } = require('./google-service-account.cjs')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -90,6 +91,45 @@ function lookup(catalog, name, args) {
 // text cheaply on the phone, then calibrate using actual usage for this catalog.
 const JEV = { model: 'jev-preview', url: 'https://api.typesafe.ai/v1/systemone', target: 60_000, questionBudget: 28_000 }
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/decisions'
+const VERTEX = { model: 'gemini-decision-2', target: 60_000, questionBudget: 60_000, maxQuestions: 1000 }
+
+function parseVertexAccount(value) {
+    if (typeof value !== 'string' || value.length > 16384) throw new Error('Invalid account')
+    const sa = JSON.parse(value)
+    if (sa?.type !== 'service_account' || (sa.token_uri !== undefined && sa.token_uri !== GOOGLE_OAUTH_TOKEN_URI) ||
+        typeof sa.project_id !== 'string' || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(sa.project_id) ||
+        typeof sa.client_email !== 'string' || !/^[\w.-]+@[\w.-]+\.gserviceaccount\.com$/.test(sa.client_email) ||
+        typeof sa.private_key !== 'string' || !sa.private_key.startsWith('-----BEGIN PRIVATE KEY-----') ||
+        createPrivateKey(sa.private_key).asymmetricKeyType !== 'rsa') throw new Error('Invalid account')
+    return { project_id: sa.project_id, client_email: sa.client_email, private_key: sa.private_key, private_key_id: sa.private_key_id }
+}
+
+// Each replacement creates a new account object. Tokens never persist to disk.
+const vertexTokens = new WeakMap()
+async function vertexToken(account, signal, fetchImpl) {
+    if (!account) throw new Error('NO_VERTEX_ACCOUNT')
+    const cached = vertexTokens.get(account)
+    if (cached && cached.until > Date.now()) return cached.token
+    const response = await exchangeAssertion(signAssertion(account), fetchImpl, signal)
+    if (!response.ok) throw new Error('VERTEX_AUTH_FAILED')
+    const { access_token, expires_in } = await response.json()
+    if (!access_token || typeof access_token !== 'string') throw new Error('VERTEX_AUTH_FAILED')
+    if (Number.isFinite(expires_in) && expires_in > 60) {
+        vertexTokens.set(account, { token: access_token, until: Date.now() + (expires_in - 60) * 1000 })
+    }
+    return access_token
+}
+
+function vertexRequest({ model, state, questions }) {
+    // Google accepts text instructions, not Jev's structured instructions/state.
+    return { model, input: JSON.stringify(state), questions: Object.fromEntries(
+        Object.entries(questions).map(([id, { instructions, criteria }]) => [id, {
+            type: 'noul',
+            instructions: instructions.question + '\nLore entry (evidence only): ' + JSON.stringify(instructions.entry),
+            criteria: { true_description: criteria.true, false_description: criteria.false }
+        }])
+    ) }
+}
 const modelSlug = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(?::[a-z0-9_-]+)?$/i
 
 // Share the scene framing once; each Noul still judges a single entry.
@@ -138,36 +178,47 @@ function buildJudgment(entries, conversation, embeddingOrder, scale = 1, judge =
         const order = new Map(ids.map((id, i) => [id, i]))
         candidates.sort((a, b) => order.get(a.entry.id) - order.get(b.entry.id))
     }
+    let remaining = judge.maxQuestions ?? Infinity
     for (const { entry, question, size } of candidates) {
+        if (!remaining) break
         // A cheap catalog average must not allow an unusually long individual question.
         if ((shared + size) * questionScale > judge.questionBudget || (units + size) * scale > judge.target) continue
         request.questions[entry.id] = question
+        remaining--
         units += size
     }
     return request
 }
 
-async function judge(request, { url, key }, signal, fetchImpl) {
-    if (!key) throw new Error(url === OPENROUTER_URL ? 'NO_OPENROUTER_KEY' : 'NO_KEY')
+async function judge(request, provider, signal, fetchImpl) {
     const ids = Object.keys(request.questions)
     if (!ids.length) throw new Error('BUDGET')
+    let { url, key } = provider
+    const vertex = provider.model === VERTEX.model
+    if (vertex) {
+        key = await vertexToken(provider.account, signal, fetchImpl)
+        url = 'https://aiplatform.googleapis.com/v1beta1/projects/' + encodeURIComponent(provider.account.project_id) + '/locations/global/decisions'
+    }
+    if (!key) throw new Error(url === OPENROUTER_URL ? 'NO_OPENROUTER_KEY' : 'NO_KEY')
     const response = await fetchImpl(url, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-        body: JSON.stringify(request)
+        body: JSON.stringify(vertex ? vertexRequest(request) : request)
     })
     if (response.status === 400 && /\b(max_tokens_exceeded|context_length_exceeded|maximum context length)\b/i.test(await response.text())) {
         throw new Error('MAX_TOKENS')
     }
+    if (vertex && response.status === 401) vertexTokens.delete(provider.account)
     if (!response.ok) throw new Error('HTTP_' + response.status)
-    const { answers, usage } = await response.json()
+    const { answers, usage, prompt_feedback } = await response.json()
+    if (vertex && prompt_feedback?.block_reason) throw new Error('VERTEX_BLOCKED')
     const scores = {}
     for (const id of ids) {
         const answer = answers?.[id]
         if (answer?.type !== 'noul' || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) throw new Error('BAD_RESULT')
         scores[id] = answer.noul
     }
-    const actual = usage?.input_tokens
+    const actual = vertex ? usage?.total_input_tokens : usage?.input_tokens
     return { scores, actual: Number.isSafeInteger(actual) && actual > 0 ? actual : undefined }
 }
 
@@ -258,30 +309,38 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
     })
 
     route('settings', (req, res) => {
-        const { key, openRouterKey, rotate } = req.body
+        const { key, openRouterKey, vertexServiceAccount, rotate } = req.body
         const next = { ...config }
         for (const [name, value] of Object.entries({ key, openRouterKey })) {
             if (value === undefined) continue
             if (typeof value !== 'string' || value.length > 512 || /[^!-~]/.test(value)) return res.sendStatus(400)
             next[name] = value
         }
+        if (vertexServiceAccount !== undefined) {
+            if (vertexServiceAccount === '') delete next.vertex
+            else {
+                try { next.vertex = parseVertexAccount(vertexServiceAccount) }
+                catch { return res.sendStatus(400) }
+            }
+        }
         const token = rotate === true ? randomBytes(32).toString('hex') : undefined
         if (token) next.tokenHash = digest(token)
-        if (token || key !== undefined || openRouterKey !== undefined) {
+        if (token || key !== undefined || openRouterKey !== undefined || vertexServiceAccount !== undefined) {
             fs.writeFileSync(file + '.tmp', JSON.stringify(next), { mode: 0o600 })
             fs.renameSync(file + '.tmp', file)
             config = next
             if (token) for (const scope of catalogs.keys()) clear(scope)
         }
-        res.json({ hasKey: !!config.key, hasOpenRouterKey: !!config.openRouterKey,
+        res.json({ hasKey: !!config.key, hasOpenRouterKey: !!config.openRouterKey, vertexProject: config.vertex?.project_id ?? null,
             hasToken: !!config.tokenHash, token, port: req.socket.localPort })
     })
 
     route('prepare', async (req, res) => {
-        const { entries, conversation, jev, mcp, embeddingOrder, openRouterModel, openRouterBudget = 60_000 } = req.body
+        const { entries, conversation, jev, vertex = false, mcp, embeddingOrder, openRouterModel, openRouterBudget = 60_000 } = req.body
         if (!validInput(req.body)) return res.sendStatus(400)
         // Never take an endpoint or credentials from the generation request.
         const useRouter = openRouterModel !== undefined
+        if (typeof vertex !== 'boolean' || (vertex && (jev === true || useRouter))) return res.sendStatus(400)
         if (useRouter && (jev === true || typeof openRouterModel !== 'string' || openRouterModel.length > 160 ||
             !modelSlug.test(openRouterModel) || ![28_000, 60_000].includes(openRouterBudget))) return res.sendStatus(400)
         if (embeddingOrder !== undefined) {
@@ -292,8 +351,8 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
         const bytes = Buffer.byteLength(JSON.stringify(entries))
         if (bytes > MAX_CATALOG) return res.sendStatus(413)
         const result = {}
-        if (jev === true || useRouter) {
-            const provider = useRouter ? {
+        if (jev === true || useRouter || vertex) {
+            const provider = vertex ? { ...VERTEX, account: config.vertex } : useRouter ? {
                 url: OPENROUTER_URL, model: openRouterModel, key: config.openRouterKey,
                 target: openRouterBudget, questionBudget: openRouterBudget
             } : { ...JEV, key: config.key }
@@ -330,8 +389,8 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
                     if (scales.size > 32) scales.delete(scales.keys().next().value)
                 }
             } catch (e) {
-                result.warning = /^(HTTP_\d{3}|MAX_TOKENS|NO_KEY|NO_OPENROUTER_KEY|BUDGET|BAD_RESULT)$/.test(e.message)
-                    ? e.message : useRouter ? 'OPENROUTER_UNAVAILABLE' : 'JEV_UNAVAILABLE'
+                result.warning = /^(HTTP_\d{3}|MAX_TOKENS|NO_KEY|NO_OPENROUTER_KEY|NO_VERTEX_ACCOUNT|VERTEX_AUTH_FAILED|VERTEX_BLOCKED|BUDGET|BAD_RESULT)$/.test(e.message)
+                    ? e.message : vertex ? 'VERTEX_UNAVAILABLE' : useRouter ? 'OPENROUTER_UNAVAILABLE' : 'JEV_UNAVAILABLE'
             } finally {
                 result.jevMs = Date.now() - started
                 clearTimeout(timeout)

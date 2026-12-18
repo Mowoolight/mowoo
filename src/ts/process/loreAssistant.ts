@@ -7,7 +7,7 @@ export const freeDecider = 'perplexity/pplx-decider-v1.3:free'
 export interface LoreOptions extends EmbeddingOptions {
     // Persisted before provider selection existed; still gates all model judgments.
     jev: boolean
-    decisionProvider?: 'jev' | 'openrouter'
+    decisionProvider?: 'jev' | 'openrouter' | 'vertex'
     openRouterModel?: string
     openRouterBudget?: 28000 | 60000
     mcp: boolean
@@ -17,12 +17,14 @@ export interface LoreOptions extends EmbeddingOptions {
 export interface LoreStatus {
     hasKey: boolean
     hasOpenRouterKey: boolean
+    vertexProject?: string | null
     hasToken: boolean
     port: number
     token?: string
 }
 
 interface LoreDetails {
+    vertex?: boolean
     openRouterModel?: string
     rows?: RankedLore[]
     embedding?: EmbeddingReport
@@ -59,6 +61,10 @@ export interface Stats extends LoreDetails, Calls {
     warning?: string
 }
 export const recentLore = writable(new Map<string, Stats>())
+
+export function judgeName(stats: LoreDetails) {
+    return stats.vertex ? 'Gemini Decision 2' : stats.openRouterModel ? 'OpenRouter' : 'Jev'
+}
 
 export type LoreSort = 'rank' | 'jev' | 'embedding'
 
@@ -125,7 +131,7 @@ async function post<T>(route: string, body: unknown, signal?: AbortSignal): Prom
     return res.status === 204 ? undefined : res.json()
 }
 
-export function loreSettings(change: { key?: string, openRouterKey?: string, rotate?: boolean } = {}) {
+export function loreSettings(change: { key?: string, openRouterKey?: string, vertexServiceAccount?: string, rotate?: boolean } = {}) {
     return post<LoreStatus>('settings', change)
 }
 
@@ -144,7 +150,9 @@ export async function prepareLore(
     })
     if (!catalog.length || signal.aborted) return { candidates: 0 }
     const useRouter = options.jev && options.decisionProvider === 'openrouter'
+    const vertex = options.jev && options.decisionProvider === 'vertex'
     const details: LoreDetails = {
+        vertex,
         openRouterModel: useRouter ? options.openRouterModel ?? freeDecider : undefined,
         rows: catalog.map(({ id, title }) => ({ id, title })),
         threshold: options.jev ? options.threshold ?? 0.65 : undefined
@@ -187,12 +195,13 @@ export async function prepareLore(
     const timeout = setTimeout(abort, 30000)
     try {
         const result = await post<LoreRun>('prepare', {
-            // Old servers must not send an OpenRouter request to TypeSafe.
-            jev: options.jev && !useRouter, openRouterModel: details.openRouterModel,
+            // Old servers must not send another provider's request to TypeSafe.
+            jev: options.jev && !useRouter && !vertex, vertex, openRouterModel: details.openRouterModel,
             openRouterBudget: useRouter ? options.openRouterBudget : undefined,
             mcp: options.mcp, entries: catalog.map(({ hasTitle, ...entry }) => entry),
             conversation, embeddingOrder: details.embedding ? details.rows.map(row => row.id) : undefined
         }, timer.signal)
+        if (vertex && !result.scores && !result.warning) result.warning = 'VERTEX_UNAVAILABLE'
         if (useRouter && !result.scores && !result.warning) result.warning = 'OPENROUTER_UNAVAILABLE'
         if (options.mcp && !result.scope) result.warning = [result.warning, 'MCP_UNAVAILABLE'].filter(Boolean).join(', ')
         return { ...details, ...result, candidates: catalog.length, prepareMs: Math.round(performance.now() - started) }
