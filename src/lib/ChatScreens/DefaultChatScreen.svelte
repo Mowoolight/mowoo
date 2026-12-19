@@ -500,6 +500,7 @@ import { isMobile } from 'src/ts/platform'
 
         // Save existing swipes before clone replaces the array
         const savedSwipes = lastMsg.swipes ? [...lastMsg.swipes] : [lastMsg.data]
+        const savedLore = savedSwipes.map((_, i) => lastMsg.loreCarry?.[i] ?? null)
 
         // The user can switch chats or characters while it generates: write
         // back by id to the chat this reroll started in, not the one on screen.
@@ -576,6 +577,9 @@ import { isMobile } from 'src/ts/platform'
 
         // Save new response to swipes
         if (!newLastMsg.swipes) {
+            if (newLastMsg.loreCarry || savedLore.some(Boolean)) {
+                newLastMsg.loreCarry = [...savedLore, newLastMsg.loreCarry?.[0] ?? null]
+            }
             newLastMsg.swipes = [...savedSwipes, newLastMsg.data]
             newLastMsg.swipeId = newLastMsg.swipes.length - 1
         }
@@ -606,6 +610,7 @@ import { isMobile } from 'src/ts/platform'
 
         const idx = lastMsg.swipeId ?? 0
         lastMsg.swipes.splice(idx, 1)
+        lastMsg.loreCarry?.splice(idx, 1)
 
         if (idx >= lastMsg.swipes.length) {
             lastMsg.swipeId = lastMsg.swipes.length - 1

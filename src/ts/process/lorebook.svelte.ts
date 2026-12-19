@@ -10,7 +10,7 @@ import { alertError, notifySuccess } from "../alert";
 import { language } from "../../lang";
 import { downloadFile } from "../globalApi.svelte";
 import { getModuleLorebooks } from "./modules";
-import { eligibleLore, prepareLore, type LoreOptions, type LoreRun } from './loreAssistant'
+import { eligibleLore, prepareLore, previousLore, type LoreOptions, type LoreRun } from './loreAssistant'
 import { loreRequestText } from './scripts'
 import { CCardLib } from "@risuai/ccardlib";
 import { v4 } from "uuid";
@@ -105,7 +105,7 @@ export function addLorebookFolder(type:number) {
 }
 
 export async function loadLoreBookV3Prompt(assistant?: {
-    options: LoreOptions, signal: AbortSignal, run: LoreRun
+    options: LoreOptions, signal: AbortSignal, run: LoreRun, continuing?: boolean
 }){
     const selectedID = get(selectedCharID)
     const char = DBState.db.characters[selectedID]
@@ -130,6 +130,8 @@ export async function loadLoreBookV3Prompt(assistant?: {
         }
     }
     const scores = assistant?.run.scores
+    const carryKeys = assistant?.run.carryKeys
+    const previous = carryKeys ? previousLore(currentChat, assistant.continuing) : undefined
     const threshold = assistant?.options.threshold ?? 0.65
     let recursivePrompt:{
         prompt: string,
@@ -290,6 +292,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
         priority:number
         relevance?: number
         candidateId?: string
+        carried?: boolean
         source:string
         inject:{
             operation:'append'|'prepend'|'replace',
@@ -301,7 +304,12 @@ export async function loadLoreBookV3Prompt(assistant?: {
     let activatedIndexes:number[] = []
     let disabledUIPrompts:string[] = []
     let matchTimes = 0
-    while(matching){
+    // Do one final, non-recursive pass after the normal rules have settled.
+    // A carry cannot trigger extra lore or displace a fresh keyword/score hit.
+    let carryPending = !!previous?.size
+    while(matching || carryPending){
+        const carryPass = !matching
+        if (carryPass) carryPending = false
         matching = false
         for(let i=0;i<fullLore.length;i++){
             if(activatedIndexes.includes(i)){
@@ -310,9 +318,8 @@ export async function loadLoreBookV3Prompt(assistant?: {
             if(!fullLore[i].alwaysActive && !fullLore[i].key){
                 continue
             }
-            // Only ordinary lore is replaced by judgment. Anything outside
-            // the input budget remains available to MCP, not auto-injected.
-            const judged = !!scores && eligibleLore(fullLore[i])
+            if (carryPass && !previous.has(carryKeys['l' + i])) continue
+            const judged = !carryPass && !!scores && eligibleLore(fullLore[i])
             const relevance = judged ? scores['l' + i] : undefined
             if (judged && !(relevance >= threshold)) continue
             let activated = true
@@ -572,7 +579,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
             })
             
 
-            if(!activated || forceState !== 'none' || fullLore[i].alwaysActive || judged){
+            if(!activated || forceState !== 'none' || fullLore[i].alwaysActive || judged || carryPass){
                 //if the lore is not activated or force activated, skip the search
             }
             else{
@@ -633,7 +640,8 @@ export async function loadLoreBookV3Prompt(assistant?: {
                     tokens: await tokenize(risuChatParser(content, {chara: char})),
                     priority: priority,
                     relevance,
-                    candidateId: judged ? 'l' + i : undefined,
+                    candidateId: judged || carryPass ? 'l' + i : undefined,
+                    carried: carryPass,
                     source: fullLore[i].comment || `lorebook ${i}`,
                     inject: inject ?? null
                 })
@@ -652,7 +660,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
                     recursive = itemRecursive
                 }
 
-                if(recursive){
+                if(recursive && !carryPass){
                     matching = true
                     recursivePrompt.push({
                         prompt: content,
@@ -665,6 +673,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
     }
 
     const activesSorted = actives.sort((a,b) => {
+        if (a.carried !== b.carried) return a.carried ? 1 : -1
         if (scores) {
             // Leave room for mandatory and explicitly triggered entries first.
             if (a.relevance === undefined && b.relevance !== undefined) return -1
@@ -675,20 +684,21 @@ export async function loadLoreBookV3Prompt(assistant?: {
     })
 
     let usedTokens = 0
-    if (scores) assistant.run.budgetExcluded = []
+    if (scores || carryKeys) assistant.run.budgetExcluded = []
 
     const activesFiltered = activesSorted.filter((act) => {
         if(usedTokens + act.tokens <= loreToken){
             usedTokens += act.tokens
             return true
         }
-        if (scores && act.candidateId) assistant.run.budgetExcluded.push(act.candidateId)
+        if (act.candidateId) assistant.run.budgetExcluded.push(act.candidateId)
         return false
     })
 
     let activesResorted = activesFiltered.sort((a,b) => {
         return b.order - a.order
     })
+    if (carryKeys) assistant.run.carriedIds = activesFiltered.filter(item => item.carried).map(item => item.candidateId)
     if (scores) {
         assistant.run.selectedIds = activesFiltered.filter(item => item.relevance !== undefined).map(item => item.candidateId)
         assistant.run.selected = assistant.run.selectedIds.length

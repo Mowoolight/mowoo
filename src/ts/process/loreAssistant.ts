@@ -1,5 +1,6 @@
 import type { loreBook, Message } from '../storage/database.svelte'
 import { writable } from 'svelte/store'
+import { hash64 } from '../storage/chatFingerprint'
 import { embeddingQueries, rankByEmbedding, type EmbeddingOptions, type EmbeddingReport, type RankedLore } from './loreEmbedding'
 
 export const freeDecider = 'perplexity/pplx-decider-v1.3:free'
@@ -11,6 +12,7 @@ export interface LoreOptions extends EmbeddingOptions {
     openRouterModel?: string
     openRouterBudget?: 28000 | 60000
     mcp: boolean
+    carryOneTurn?: boolean
     threshold: number
 }
 
@@ -38,9 +40,12 @@ interface LoreDetails {
     budgetExcluded?: string[]
     threshold?: number
     selectedIds?: string[]
+    carriedIds?: string[]
 }
 
 export interface LoreRun extends LoreDetails {
+    carryKeys?: Record<string, string>
+    reply?: { generationId: string, signal: AbortSignal }
     scope?: string
     scores?: Record<string, number>
     warning?: string
@@ -49,6 +54,7 @@ export interface LoreRun extends LoreDetails {
 }
 
 interface Calls {
+    readIds?: string[]
     searches?: number
     reads?: number
     calls?: ({ query: string, total: number } | { ids: string[] })[]
@@ -61,6 +67,29 @@ export interface Stats extends LoreDetails, Calls {
     warning?: string
 }
 export const recentLore = writable(new Map<string, Stats>())
+
+// Re-reading the actual preceding reply also handles retries and rewinding a chat.
+export function previousLore(messages: Message[], continuing = false) {
+    for (let i = messages.length - (continuing ? 2 : 1); i >= 0; i--) {
+        const message = messages[i]
+        if (message.disabled === 'allBefore') break
+        if (message.disabled || message.isComment || message.role !== 'char') continue
+        const keys = message.loreCarry?.[message.swipeId ?? 0]
+        if (keys === 'incomplete') continue
+        return new Set(Array.isArray(keys) ? keys : [])
+    }
+    return new Set<string>()
+}
+
+export function recordLore(messages: Message[], generationId: string, fresh: string[]) {
+    const message = messages.findLast(m => m.chatId === generationId || m.generationInfo?.generationId === generationId)
+    if (!message || message.role !== 'char' || !message.data.trim()) return
+    const slot = message.swipeId ?? 0
+    const prior = message.loreCarry?.[slot]
+    // Continuing the same reply can add new decisions, but never renew a carry.
+    message.loreCarry ??= []
+    message.loreCarry[slot] = [...new Set([...(Array.isArray(prior) ? prior : []), ...fresh])]
+}
 
 export function judgeName(stats: LoreDetails) {
     return stats.vertex ? 'Gemini Decision 2' : stats.openRouterModel ? 'OpenRouter' : 'Jev'
@@ -157,6 +186,12 @@ export async function prepareLore(
         rows: catalog.map(({ id, title }) => ({ id, title })),
         threshold: options.jev ? options.threshold ?? 0.65 : undefined
     }
+    // l0/l1/... are request-local. Hash the unrendered source so a reorder
+    // or changing CBS variables won't select a different entry next turn.
+    const carryKeys = options.carryOneTurn ? Object.fromEntries(catalog.map(({ id }) => {
+        const e = entries[Number(id.slice(1))]
+        return [id, hash64(JSON.stringify([e.id, e.comment, e.key, e.content]))]
+    })) : undefined
     const recent = options.jev ? await recentLoreMessages(messages, filter, signal) : []
     if (signal.aborted) return {}
     const conversation = recent.filter(m => m.data?.trim()).map(m => ({ role: m.role, text: m.data }))
@@ -204,9 +239,9 @@ export async function prepareLore(
         if (vertex && !result.scores && !result.warning) result.warning = 'VERTEX_UNAVAILABLE'
         if (useRouter && !result.scores && !result.warning) result.warning = 'OPENROUTER_UNAVAILABLE'
         if (options.mcp && !result.scope) result.warning = [result.warning, 'MCP_UNAVAILABLE'].filter(Boolean).join(', ')
-        return { ...details, ...result, candidates: catalog.length, prepareMs: Math.round(performance.now() - started) }
+        return { ...details, ...result, carryKeys, candidates: catalog.length, prepareMs: Math.round(performance.now() - started) }
     } catch (error) {
-        return { ...details, candidates: catalog.length, prepareMs: Math.round(performance.now() - started),
+        return { ...details, carryKeys, candidates: catalog.length, prepareMs: Math.round(performance.now() - started),
             warning: error instanceof Error ? error.message : 'LORE_UNAVAILABLE' }
     } finally {
         clearTimeout(timeout)
@@ -215,17 +250,21 @@ export async function prepareLore(
 }
 
 export async function finishLore(chatId: string, run: LoreRun) {
-    if (run.candidates === undefined) return
+    if (run.candidates === undefined) return []
     // Best effort on navigation/offline; the server also expires abandoned scopes.
-    const counts = run.scope ? await post<Calls>('release', { scope: run.scope }).catch(() => ({})) : {}
-    if (!chatId) return
-    recentLore.update(history => {
+    const { scope, carryKeys, reply, ...stats } = run
+    const counts: Calls = scope ? await post<Calls>('release', { scope, includeReads: !!carryKeys },
+        AbortSignal.timeout(4000)).catch(() => ({})) : {}
+    if (chatId) recentLore.update(history => {
         history.delete(chatId)
-        const { scope, ...stats } = run
         history.set(chatId, { ...stats, candidates: run.candidates, evaluated: run.scores && Object.keys(run.scores).length, ...counts })
         if (history.size > 32) history.delete(history.keys().next().value)
         return history
     })
+    if (!carryKeys) return []
+    const reads = counts.readIds ?? counts.calls?.flatMap(call => 'ids' in call ? call.ids : []) ?? []
+    const ids = new Set([...(run.selectedIds ?? []), ...reads])
+    return [...ids].map(id => carryKeys[id]).filter(Boolean)
 }
 
 export function loreInstructions(scope: string) {

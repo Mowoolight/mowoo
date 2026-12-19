@@ -107,6 +107,9 @@
                 {#if last.evaluated !== undefined}
                     <br/>{judgeName(last)} 평가 {last.evaluated}개 · 선별 {last.selected ?? 0}개
                 {/if}
+                {#if last.carriedIds}
+                    <br/>직전 턴 유지 {last.carriedIds.length}개
+                {/if}
                 {#if last.searches !== undefined}
                     <br/>MCP 검색 {last.searches}회 · 읽기 {last.reads}회
                 {/if}
@@ -203,6 +206,10 @@
         {/if}
         <Check check={options.mcp} onChange={mcp => update({ mcp })} name="Yumi 추가 조회 (MCP)" />
         <p class="text-textcolor2">본문 모델이 현재 응답에 필요한 일반 로어를 검색하고 읽습니다. Yumi에서 도구를 지원하는 모델을 선택하세요.</p>
+        {#if options.jev || options.mcp}
+            <Check check={!!options.carryOneTurn} onChange={carryOneTurn => update({ carryOneTurn })} name="직전 턴 로어 1회 유지" />
+            <p class="text-textcolor2">직전 답변에 선별된 로어와 MCP가 읽은 로어를 남은 토큰 예산 안에서 한 번 더 사용합니다. 다시 선별되거나 읽힌 경우에만 연장됩니다.</p>
+        {/if}
         <div class="border-t border-darkborderc pt-3 font-semibold">서버 공통 연결 설정</div>
         {#if status}
             <label>TypeSafe API Key · {status.hasKey ? '저장됨' : '미등록'}

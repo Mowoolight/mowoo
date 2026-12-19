@@ -37,7 +37,7 @@ it.each([undefined, 'perplexity/pplx-decider-v1.3:free'])('sorts by judgment or 
 it('distinguishes exclusions and filters the detailed Vertex log by title', async () => {
     const target = document.createElement('div')
     const details = mount(LoreRunDetails, { target, props: { stats: {
-        vertex: true, candidates: 4, threshold: 0.65, selectedIds: ['l1'], budgetExcluded: ['l2'],
+        vertex: true, candidates: 4, threshold: 0.65, selectedIds: ['l1'], budgetExcluded: ['l2'], carriedIds: ['l3'],
         jevMessages: 6, jevSkipped: 2,
         jevTokens: { target: 60000, estimated: 39210, actual: 38111, retried: true },
         scores: { l1: 0.98, l2: 0.74, l3: 0.03 },
@@ -54,7 +54,7 @@ it('distinguishes exclusions and filters the detailed Vertex log by title', asyn
         expect(target.textContent).toContain('예상 39,210 · 실제 38,111')
         expect(target.textContent).toContain('1회 재시도')
         expect(target.textContent).toContain('토큰 예산 초과')
-        expect(target.textContent).toContain('기준 미달')
+        expect(target.textContent).toContain('직전 턴 유지')
         expect(target.textContent).toContain('평가 한도 제외')
         const search = target.querySelector('input')
         search.value = '노아'

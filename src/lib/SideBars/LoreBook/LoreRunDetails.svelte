@@ -7,6 +7,7 @@
     let sort = $state<LoreSort>('rank')
     let limit = $state(20)
     let selected = $derived(new Set(stats.selectedIds))
+    let carried = $derived(new Set(stats.carriedIds))
     let titles = $derived(new Map(stats.rows?.map(item => [item.id, item.title]) ?? []))
     let rows = $derived(loreResultRows(stats, filter, sort))
     let list = $state<HTMLDivElement>()
@@ -15,11 +16,13 @@
         if (list) list.scrollTop = 0
     }
     function reason(id: string) {
+        if (carried.has(id)) return '직전 턴 유지'
+        if (stats.budgetExcluded?.includes(id)) return '토큰 예산 초과'
         if (!stats.scores) return '평가 안 됨'
         if (stats.scores[id] === undefined) return '평가 한도 제외'
         if (selected.has(id)) return '선별'
         if (stats.scores[id] < stats.threshold) return '기준 미달'
-        return stats.budgetExcluded?.includes(id) ? '토큰 예산 초과' : '기존 조건 제외'
+        return '기존 조건 제외'
     }
 </script>
 
@@ -68,6 +71,9 @@
                 <p>조회 기록 없음</p>
             {/each}
         {/if}
+        {#if stats.threshold === undefined && carried.size}
+            <div>직전 턴 유지 · {[...carried].map(id => titles.get(id) ?? id).join(', ')}</div>
+        {/if}
         {#if stats.threshold !== undefined && stats.rows?.length}
             <div class="font-semibold text-textcolor">후보별 결과 · {judge} 기준 {stats.threshold.toFixed(2)}</div>
             {#if stats.embedding}
@@ -87,7 +93,7 @@
                     <div class="border-b border-darkborderc py-2 tabular-nums">
                         <div class="flex flex-wrap justify-between gap-1">
                             <span class="text-textcolor">{row.title} · {row.id}</span>
-                            <strong class:text-green-400={selected.has(row.id)}>{reason(row.id)}</strong>
+                            <strong class:text-green-400={selected.has(row.id)} class:text-sky-400={carried.has(row.id)}>{reason(row.id)}</strong>
                         </div>
                         {#if row.similarity !== undefined}임베딩 {row.similarity.toFixed(3)} · {/if}
                         {judge} {stats.scores?.[row.id]?.toFixed(3) ?? '—'}

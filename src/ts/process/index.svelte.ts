@@ -7,7 +7,7 @@ import { language } from "../../lang";
 import { alertError, notifyError } from "../alert";
 import { parseChatML } from "../parser/chatML";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
-import { loreInstructions, finishLore, type LoreRun } from './loreAssistant'
+import { loreInstructions, finishLore, recordLore, type LoreRun } from './loreAssistant'
 import { findCharacterbyId, getAuthorNoteDefaultText, getPersonaPrompt, getUserName, isLastCharPunctuation, trimUntilPunctuation, parseToggleSyntax, prebuiltAssetCommand } from "../util";
 import { requestChatData } from "./request/request";
 import { stableDiff } from "./stableDiff";
@@ -121,11 +121,21 @@ function promptCbsSources(char:character, chat:Chat):string[] {
 export async function sendChat(chatProcessIndex = -1, arg:Parameters<typeof runSendChat>[1] = {}):Promise<boolean> {
     const target = getSendTarget()
     const loreRun: LoreRun = {}
+    let completed = false
     try {
-        return await runSendChat(chatProcessIndex, arg, loreRun)
+        completed = await runSendChat(chatProcessIndex, arg, loreRun)
+        return completed
     }
     finally {
-        void finishLore(target.chatId, loreRun)
+        const released = finishLore(target.chatId, loreRun)
+        const reply = loreRun.reply
+        if (completed && reply && !reply.signal.aborted) {
+            // Wait for successful MCP reads before allowing another turn.
+            // Resolve by ID after the await: the user can switch chats mid-send.
+            const keys = await released
+            const chat = DBState.db.characters.find(c => c?.chaId === target.chaId)?.chats?.find(c => c?.id === target.chatId)
+            if (chat?.message && !reply.signal.aborted) recordLore(chat.message, reply.generationId, keys)
+        }
         if (!arg.preview && !arg.previewPrompt) saveSendTargetIfHidden(target)
     }
 }
@@ -230,6 +240,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
             const m:Message = {
                 role: 'char',
+                loreCarry: ['incomplete'],
                 data: `\`\`\`risuerror\n${error}\n\`\`\``,
                 time: Date.now(),
             }
@@ -561,12 +572,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     const chatChanged = () => DBState.db.characters[get(selectedCharID)]?.chaId !== currentChar.chaId ||
         DBState.db.characters[get(selectedCharID)]?.chats?.[nowChatroom.chatPage]?.id !== realChatId
     const lorepmt = useAssistant && chatChanged() ? null : await loadLoreBookV3Prompt(
-        useAssistant ? { options, signal: abortSignal, run: loreRun } : undefined)
+        useAssistant ? { options, signal: abortSignal, run: loreRun, continuing: arg.continue } : undefined)
     if (!lorepmt || lorepmt.cancelled || (useAssistant && chatChanged())) {
         endGeneration(genKey, { generationId })
         if (realChatId) clearPendingSend(realChatId)
         return false
     }
+    if (loreRun.carryKeys) loreRun.reply = { generationId, signal: abortSignal }
     if (loreRun.warning) {
         const fallback = options && options.jev && !loreRun.scores ? ' · 키워드 방식으로 진행합니다.' : ''
         notifyError('Lorebook: ' + loreRun.warning + fallback)
@@ -1667,6 +1679,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             DBState.db.characters[selectedChar].chats[selectedChat].message.push({
                 role: 'char',
                 data: "",
+                ...(loreRun.reply ? { loreCarry: ['incomplete'] as Message['loreCarry'] } : {}),
                 saying: currentChar.chaId,
                 time: Date.now(),
                 generationInfo,
@@ -1908,6 +1921,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 DBState.db.characters[selectedChar].chats[selectedChat].message.push({
                     role: msg[0],
                     data: result,
+                    ...(loreRun.reply ? { loreCarry: ['incomplete'] as Message['loreCarry'] } : {}),
                     saying: currentChar.chaId,
                     time: Date.now(),
                     generationInfo,

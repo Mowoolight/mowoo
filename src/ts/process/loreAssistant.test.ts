@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { loreBook } from '../storage/database.svelte'
-import { eligibleLore, recentLoreMessages, type LoreRun } from './loreAssistant'
+import type { loreBook, Message } from '../storage/database.svelte'
+import { eligibleLore, finishLore, previousLore, recentLoreMessages, recordLore, type LoreRun } from './loreAssistant'
 import { loadLoreBookV3Prompt } from './lorebook.svelte'
 
 const { char, moduleLore } = vi.hoisted(() => ({
     char: {
         chatPage: 0,
         globalLore: [] as loreBook[],
-        chats: [{ message: [{ role: 'user', data: '유우카' }], localLore: [] as loreBook[] }],
+        chats: [{ message: [] as Message[], localLore: [] as loreBook[] }],
         loreSettings: { tokenBudget: 2, scanDepth: 5 }
     },
     moduleLore: [] as loreBook[]
@@ -39,6 +39,7 @@ const assist = (run: LoreRun) => ({
 beforeEach(() => {
     vi.stubGlobal('safeStructuredClone', structuredClone)
     char.globalLore = [book('고정', { alwaysActive: true }), book('유우카')]
+    char.chats[0].message = [{ role: 'user', data: '유우카' }]
     char.chats[0].localLore = [book('노아')]
     moduleLore.splice(0, moduleLore.length, book('세미나'))
 })
@@ -163,6 +164,76 @@ it('falls back to keyword matching on a rejected Jev request', async () => {
     const { actives } = await loadLoreBookV3Prompt(assist(run))
     expect(actives.map(item => item.source).sort()).toEqual(['고정', '유우카'])
     expect(run.warning).toBe('HTTP_429')
+})
+
+async function stickyTurn(scores?: Record<string, number>, readIds: string[] = [], jev = true) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('release')
+        ? { readIds, calls: [{ query: '세미나', total: 1 }] }
+        : { scores, scope: 'this-turn' })))
+    const run: LoreRun = {}
+    const base = assist(run)
+    const { actives } = await loadLoreBookV3Prompt({ ...base, options: { ...base.options, jev, carryOneTurn: true } })
+    const keys = await finishLore('chat', run)
+    const messages = char.chats[0].message
+    const chatId = 'reply-' + messages.length
+    messages.push({ role: 'char', data: '본문', chatId, loreCarry: ['incomplete'] })
+    recordLore(messages, chatId, keys)
+    messages.push({ role: 'user', data: '(OOC: 계속)' })
+    return { run, active: actives.map(a => a.source).sort(), keys }
+}
+
+it('carries only fresh budget winners for one turn, including when the judge skipped the entry', async () => {
+    const first = await stickyTurn({ l1: 0.8, l2: 0.95 })
+    expect(first.keys).toHaveLength(1)
+    expect(first.run.budgetExcluded).toEqual(['l1'])
+    const second = await stickyTurn({ l1: 0.03 })
+    expect(second.active).toEqual(['고정', '노아'])
+    expect(second.run.carriedIds).toEqual(['l2'])
+    expect(second.run.selectedIds).toEqual([])
+    expect(second.keys).toEqual([])
+    expect((await stickyTurn({ l2: 0.4 })).active).toEqual(['고정'])
+})
+
+it('renews only on a fresh hit or read, always yielding to new selections', async () => {
+    await stickyTurn({ l2: 0.92 })
+    const renewed = await stickyTurn({ l2: 0.88 }, ['l2'])
+    expect(renewed.keys).toHaveLength(1)
+    expect(renewed.run.carriedIds).toEqual([])
+    const held = await stickyTurn({ l2: 0.01 }, ['l2'])
+    expect(held.run.carriedIds).toEqual(['l2'])
+    const full = await stickyTurn({ l1: 0.66 })
+    expect(full.active).toEqual(['고정', '유우카'])
+    expect(full.run.budgetExcluded).toEqual(['l2'])
+    expect(full.run.carriedIds).toEqual([])
+})
+
+it('uses actual reads in MCP-only mode, ignores search, and follows reordered but not disabled entries', async () => {
+    char.chats[0].message = [{ role: 'user', data: '안녕' }]
+    const first = await stickyTurn(undefined, ['l2'], false)
+    expect(first.active).toEqual(['고정'])
+    expect(first.keys).toHaveLength(1)
+    char.globalLore.unshift(book('히마리'))
+    const second = await stickyTurn(undefined, ['l3'], false)
+    expect(second.active).toEqual(['고정', '노아'])
+    expect(second.run.carriedIds).toEqual(['l3'])
+    char.chats[0].localLore[0].key = ''
+    expect((await stickyTurn(undefined, [], false)).active).toEqual(['고정'])
+})
+
+it('does not consume carry on cancellation or reroll and honors swipe, chat and history boundaries', () => {
+    const messages: Message[] = [
+        { role: 'char', data: 'A', loreCarry: [['a'], ['b']], swipeId: 1 },
+        { role: 'user', data: 'next' },
+        { role: 'char', data: 'partial', loreCarry: ['incomplete'], chatId: 'failed' }
+    ]
+    expect([...previousLore(messages)]).toEqual(['b'])
+    messages.pop()
+    expect([...previousLore(messages)]).toEqual(['b'])
+    messages[0].swipeId = 0
+    expect([...previousLore(messages)]).toEqual(['a'])
+    expect(previousLore([]).size).toBe(0)
+    messages[1].disabled = 'allBefore'
+    expect(previousLore(messages).size).toBe(0)
 })
 
 it('keeps disabled, conditional and structural entries out of the catalog', () => {

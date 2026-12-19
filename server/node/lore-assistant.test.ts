@@ -216,6 +216,17 @@ describe('Lore MCP and Jev', () => {
         expect((await call('knowledge_read', { ...args, offset: 12000 })).items[0].text).toBe('끝')
         await api('release', { scope: other.scope })
     })
+    it('keeps actual MCP reads beyond the call log, ignoring duplicate, unknown and empty reads', async () => {
+        const { scope } = await api('prepare', { mcp: true, conversation, entries: [
+            ...entries, { ...entries[0], id: 'l2' }
+        ] })
+        await call('knowledge_read', { scope, ids: ['l1', 'missing', 'l1'] })
+        await call('knowledge_read', { scope, ids: ['l2'], offset: 999 })
+        for (let i = 0; i < 50; i++) await call('knowledge_search', { scope, query: '노아' })
+        const result = await api('release', { scope, includeReads: true })
+        expect(result.calls).toHaveLength(50)
+        expect(result.readIds).toEqual(['l1'])
+    })
     it('finds lore without literal keys by title or body and reads it by id', async () => {
         const { scope } = await api('prepare', { mcp: true, entries: [{ ...entries[0], keys: '' }], conversation })
         for (const query of ['노아', '서기']) {

@@ -260,10 +260,15 @@ function rpc(body, catalogs) {
                 const data = lookup(catalog.entries, name, args)
                 const search = name === 'knowledge_search'
                 if (search) catalog.searches++
-                else catalog.reads++
+                else {
+                    catalog.reads++
+                    // The UI retains only the last 50 calls. Keep successful reads
+                    // separately so later searches can't evict them.
+                    for (const item of data.items) if (item.text) catalog.readIds.add(item.id)
+                }
                 if (catalog.calls.length === 50) catalog.calls.shift()
                 catalog.calls.push(search ? { query: args.query, total: data.total } : {
-                    ids: data.items.filter(item => !item.error).map(item => item.id)
+                    ids: data.items.filter(item => item.text).map(item => item.id)
                 })
                 return ok({ content: [{ type: 'text', text: JSON.stringify(data) }] })
             } catch {
@@ -402,7 +407,7 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
             const total = Array.from(catalogs.values()).reduce((sum, c) => sum + c.bytes, bytes)
             if (catalogs.size < 32 && total <= MAX_CATALOG * 4) {
                 const scope = randomBytes(12).toString('hex')
-                catalogs.set(scope, { entries, bytes, searches: 0, reads: 0, calls: [], expires: Date.now() + TTL,
+                catalogs.set(scope, { entries, bytes, searches: 0, reads: 0, calls: [], readIds: new Set(), expires: Date.now() + TTL,
                     timer: setTimeout(() => clear(scope), TTL).unref() })
                 result.scope = scope
             }
@@ -412,7 +417,8 @@ function registerLore(app, { saveDir, auth, fetchImpl = fetch }) {
     route('release', (req, res) => {
         const catalog = catalogs.get(req.body.scope)
         clear(req.body.scope)
-        res.json(catalog ? { searches: catalog.searches, reads: catalog.reads, calls: catalog.calls } : {})
+        res.json(catalog ? { searches: catalog.searches, reads: catalog.reads, calls: catalog.calls,
+            readIds: req.body.includeReads === true ? [...catalog.readIds] : undefined } : {})
     })
 
     // Only the local Yumi connection (including PocketRisu's Node proxy)

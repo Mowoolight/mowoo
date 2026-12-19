@@ -2405,6 +2405,8 @@ export interface Message{
     isComment?:boolean
     swipes?: string[]
     swipeId?: number
+    // Aligned with swipes (slot 0 for a single reply). Never store lore text here.
+    loreCarry?: (string[] | 'incomplete' | null)[]
 }
 
 export interface MessageGenerationInfo{
