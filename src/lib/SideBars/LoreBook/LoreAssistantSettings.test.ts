@@ -16,6 +16,28 @@ vi.mock('src/ts/stores.svelte', () => ({
 }))
 vi.mock('src/ts/globalApi.svelte', () => ({ forageStorage: { createAuth: async () => 'app-auth' } }))
 
+it('preserves the legacy toggle and persists a per-bot retention period including OFF', async () => {
+    const target = document.createElement('div')
+    const before = db.loreAssistants.bot
+    db.loreAssistants.bot = { ...before, carryOneTurn: true }
+    const settings = mount(LoreAssistantSettings, { target, props: { chaId: 'bot' } })
+    try {
+        await tick()
+        const duration = target.querySelector<HTMLSelectElement>('select[aria-label="로어 유지 기간"]')
+        expect(duration.value).toBe('1')
+        expect(Array.from(duration.options, option => option.text)).toEqual(['OFF', '1턴', '2턴', '3턴'])
+        for (const turns of [2, 3, 0]) {
+            duration.value = String(turns)
+            duration.dispatchEvent(new Event('change', { bubbles: true }))
+            await tick()
+            expect(db.loreAssistants.bot.carryTurns).toBe(turns)
+        }
+    } finally {
+        await unmount(settings)
+        db.loreAssistants.bot = before
+    }
+})
+
 it('saves Vertex credentials only through server settings and clears the input', async () => {
     const target = document.createElement('div')
     const before = db.loreAssistants.bot

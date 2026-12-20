@@ -1,6 +1,6 @@
 <script lang="ts">
     import { DBState, selectedCharID } from 'src/ts/stores.svelte'
-    import { freeDecider, judgeName, loreSettings, recentLore, type LoreOptions, type LoreStatus } from 'src/ts/process/loreAssistant'
+    import { carryDuration, freeDecider, judgeName, loreSettings, recentLore, type LoreOptions, type LoreStatus } from 'src/ts/process/loreAssistant'
     import Check from '../../UI/GUI/CheckInput.svelte'
     import { defaultWeights, embeddingWeights } from 'src/ts/process/loreEmbedding'
     import LoreRunDetails from './LoreRunDetails.svelte'
@@ -108,7 +108,7 @@
                     <br/>{judgeName(last)} 평가 {last.evaluated}개 · 선별 {last.selected ?? 0}개
                 {/if}
                 {#if last.carriedIds}
-                    <br/>직전 턴 유지 {last.carriedIds.length}개
+                    <br/>이전 로어 유지 {last.carriedIds.length}개 · 최대 {last.carryTurns ?? 1}턴
                 {/if}
                 {#if last.searches !== undefined}
                     <br/>MCP 검색 {last.searches}회 · 읽기 {last.reads}회
@@ -207,8 +207,17 @@
         <Check check={options.mcp} onChange={mcp => update({ mcp })} name="Yumi 추가 조회 (MCP)" />
         <p class="text-textcolor2">본문 모델이 현재 응답에 필요한 일반 로어를 검색하고 읽습니다. Yumi에서 도구를 지원하는 모델을 선택하세요.</p>
         {#if options.jev || options.mcp}
-            <Check check={!!options.carryOneTurn} onChange={carryOneTurn => update({ carryOneTurn })} name="직전 턴 로어 1회 유지" />
-            <p class="text-textcolor2">직전 답변에 선별된 로어와 MCP가 읽은 로어를 남은 토큰 예산 안에서 한 번 더 사용합니다. 다시 선별되거나 읽힌 경우에만 연장됩니다.</p>
+            <label>로어 유지 기간
+                <select class="mt-1 w-full rounded border border-darkborderc bg-darkbg p-2"
+                    aria-label="로어 유지 기간" value={String(carryDuration(options))}
+                    onchange={e => update({ carryTurns: Number(e.currentTarget.value) as LoreOptions['carryTurns'] })}>
+                    <option value="0">OFF</option>
+                    <option value="1">1턴</option>
+                    <option value="2">2턴</option>
+                    <option value="3">3턴</option>
+                </select>
+            </label>
+            <p class="text-textcolor2">이번 턴 선별 후 남은 예산에 이전 로어를 최신순으로 넣습니다. 다시 선별되거나 MCP가 본문을 읽으면 유지 기간이 갱신됩니다.</p>
         {/if}
         <div class="border-t border-darkborderc pt-3 font-semibold">서버 공통 연결 설정</div>
         {#if status}

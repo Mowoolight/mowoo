@@ -15,8 +15,12 @@
         limit = 20
         if (list) list.scrollTop = 0
     }
+    function carryLabel(id: string) {
+        const age = stats.carryAges?.[id] ?? 1
+        return (age === 1 ? '직전 턴 유지' : age + '턴 전 유지') + ' (' + age + '/' + (stats.carryTurns ?? 1) + ')'
+    }
     function reason(id: string) {
-        if (carried.has(id)) return '직전 턴 유지'
+        if (carried.has(id)) return carryLabel(id)
         if (stats.budgetExcluded?.includes(id)) return '토큰 예산 초과'
         if (!stats.scores) return '평가 안 됨'
         if (stats.scores[id] === undefined) return '평가 한도 제외'
@@ -72,7 +76,9 @@
             {/each}
         {/if}
         {#if stats.threshold === undefined && carried.size}
-            <div>직전 턴 유지 · {[...carried].map(id => titles.get(id) ?? id).join(', ')}</div>
+            {#each [...carried] as id}
+                <div>{carryLabel(id)} · {titles.get(id) ?? id}</div>
+            {/each}
         {/if}
         {#if stats.threshold !== undefined && stats.rows?.length}
             <div class="font-semibold text-textcolor">후보별 결과 · {judge} 기준 {stats.threshold.toFixed(2)}</div>

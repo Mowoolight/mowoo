@@ -131,7 +131,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
     }
     const scores = assistant?.run.scores
     const carryKeys = assistant?.run.carryKeys
-    const previous = carryKeys ? previousLore(currentChat, assistant.continuing) : undefined
+    const previous = carryKeys ? previousLore(currentChat, assistant.run.carryTurns, assistant.continuing) : undefined
     const threshold = assistant?.options.threshold ?? 0.65
     let recursivePrompt:{
         prompt: string,
@@ -292,7 +292,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
         priority:number
         relevance?: number
         candidateId?: string
-        carried?: boolean
+        carryAge: number
         source:string
         inject:{
             operation:'append'|'prepend'|'replace',
@@ -318,7 +318,8 @@ export async function loadLoreBookV3Prompt(assistant?: {
             if(!fullLore[i].alwaysActive && !fullLore[i].key){
                 continue
             }
-            if (carryPass && !previous.has(carryKeys['l' + i])) continue
+            const carryAge = carryPass ? previous.get(carryKeys['l' + i]) : 0
+            if (carryPass && !carryAge) continue
             const judged = !carryPass && !!scores && eligibleLore(fullLore[i])
             const relevance = judged ? scores['l' + i] : undefined
             if (judged && !(relevance >= threshold)) continue
@@ -641,7 +642,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
                     priority: priority,
                     relevance,
                     candidateId: judged || carryPass ? 'l' + i : undefined,
-                    carried: carryPass,
+                    carryAge,
                     source: fullLore[i].comment || `lorebook ${i}`,
                     inject: inject ?? null
                 })
@@ -673,7 +674,7 @@ export async function loadLoreBookV3Prompt(assistant?: {
     }
 
     const activesSorted = actives.sort((a,b) => {
-        if (a.carried !== b.carried) return a.carried ? 1 : -1
+        if (a.carryAge !== b.carryAge) return a.carryAge - b.carryAge
         if (scores) {
             // Leave room for mandatory and explicitly triggered entries first.
             if (a.relevance === undefined && b.relevance !== undefined) return -1
@@ -698,7 +699,11 @@ export async function loadLoreBookV3Prompt(assistant?: {
     let activesResorted = activesFiltered.sort((a,b) => {
         return b.order - a.order
     })
-    if (carryKeys) assistant.run.carriedIds = activesFiltered.filter(item => item.carried).map(item => item.candidateId)
+    if (carryKeys) {
+        const carried = activesFiltered.filter(item => item.carryAge > 0)
+        assistant.run.carriedIds = carried.map(item => item.candidateId)
+        assistant.run.carryAges = Object.fromEntries(carried.map(item => [item.candidateId, item.carryAge]))
+    }
     if (scores) {
         assistant.run.selectedIds = activesFiltered.filter(item => item.relevance !== undefined).map(item => item.candidateId)
         assistant.run.selected = assistant.run.selectedIds.length

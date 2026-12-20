@@ -166,13 +166,13 @@ it('falls back to keyword matching on a rejected Jev request', async () => {
     expect(run.warning).toBe('HTTP_429')
 })
 
-async function stickyTurn(scores?: Record<string, number>, readIds: string[] = [], jev = true) {
+async function stickyTurn(scores?: Record<string, number>, readIds: string[] = [], jev = true, carryTurns?: 0 | 1 | 2 | 3) {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('release')
         ? { readIds, calls: [{ query: '세미나', total: 1 }] }
         : { scores, scope: 'this-turn' })))
     const run: LoreRun = {}
     const base = assist(run)
-    const { actives } = await loadLoreBookV3Prompt({ ...base, options: { ...base.options, jev, carryOneTurn: true } })
+    const { actives } = await loadLoreBookV3Prompt({ ...base, options: { ...base.options, jev, carryOneTurn: true, carryTurns } })
     const keys = await finishLore('chat', run)
     const messages = char.chats[0].message
     const chatId = 'reply-' + messages.length
@@ -220,20 +220,59 @@ it('uses actual reads in MCP-only mode, ignores search, and follows reordered bu
     expect((await stickyTurn(undefined, [], false)).active).toEqual(['고정'])
 })
 
+it.each([2, 3] as const)('expires after exactly %i completed turns without refreshing from a carry', async turns => {
+    await stickyTurn({ l2: 0.94 }, [], true, turns)
+    for (let age = 1; age <= turns; age++) {
+        const held = await stickyTurn({}, [], true, turns)
+        expect(held.run.carryAges).toEqual({ l2: age })
+        expect(held.keys).toEqual([])
+    }
+    expect((await stickyTurn({}, [], true, turns)).active).toEqual(['고정'])
+})
+
+it('prefers new selections, then newer reads over older hits regardless of catalog order', async () => {
+    await stickyTurn({ l1: 0.97 }, [], true, 3)
+    await stickyTurn({ l2: 0.89 }, [], true, 3)
+    const newest = await stickyTurn({ l3: 0.7 }, ['l3'], true, 3)
+    expect(newest.run.selectedIds).toEqual(['l3'])
+    expect(newest.run.budgetExcluded).toEqual(['l2', 'l1'])
+    const next = await stickyTurn({}, ['l1'], true, 3)
+    expect(next.run.carryAges).toEqual({ l3: 1 })
+    expect(next.run.budgetExcluded).toEqual(['l2', 'l1'])
+    expect((await stickyTurn({}, [], true, 3)).run.carryAges).toEqual({ l1: 1 })
+})
+
+it('uses the newest occurrence, handles in-place continuation and honors explicit OFF over the old toggle', async () => {
+    await stickyTurn({ l2: 0.9 }, [], true, 3)
+    await stickyTurn({}, ['l2'], true, 3)
+    expect((await stickyTurn({}, [], true, 3)).run.carryAges).toEqual({ l2: 1 })
+    const off = await stickyTurn({}, [], true, 0)
+    expect(off.active).toEqual(['고정'])
+    expect(off.run.carryKeys).toBeUndefined()
+    const history: Message[] = [
+        { role: 'char', data: 'old', loreCarry: [['old', 'both']] },
+        { role: 'user', data: 'next' },
+        { role: 'char', data: 'new', loreCarry: [['new', 'both']] },
+        { role: 'char', data: 'partial', loreCarry: ['incomplete'] },
+        { role: 'char', data: 'continuing', loreCarry: [['current']] }
+    ]
+    expect(Object.fromEntries(previousLore(history, 2, true))).toEqual({ old: 2, both: 1, new: 1 })
+})
+
 it('does not consume carry on cancellation or reroll and honors swipe, chat and history boundaries', () => {
     const messages: Message[] = [
         { role: 'char', data: 'A', loreCarry: [['a'], ['b']], swipeId: 1 },
         { role: 'user', data: 'next' },
         { role: 'char', data: 'partial', loreCarry: ['incomplete'], chatId: 'failed' }
     ]
-    expect([...previousLore(messages)]).toEqual(['b'])
+    expect([...previousLore(messages, 3)]).toEqual([['b', 1]])
     messages.pop()
-    expect([...previousLore(messages)]).toEqual(['b'])
+    expect([...previousLore(messages, 3)]).toEqual([['b', 1]])
     messages[0].swipeId = 0
-    expect([...previousLore(messages)]).toEqual(['a'])
-    expect(previousLore([]).size).toBe(0)
+    expect([...previousLore(messages, 3)]).toEqual([['a', 1]])
+    expect(previousLore([], 3).size).toBe(0)
     messages[1].disabled = 'allBefore'
-    expect(previousLore(messages).size).toBe(0)
+    expect(previousLore(messages, 3).size).toBe(0)
 })
 
 it('keeps disabled, conditional and structural entries out of the catalog', () => {

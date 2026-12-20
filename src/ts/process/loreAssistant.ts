@@ -12,6 +12,8 @@ export interface LoreOptions extends EmbeddingOptions {
     openRouterModel?: string
     openRouterBudget?: 28000 | 60000
     mcp: boolean
+    carryTurns?: 0 | 1 | 2 | 3
+    // Legacy toggle: keep existing bots on one turn until explicitly changed.
     carryOneTurn?: boolean
     threshold: number
 }
@@ -41,6 +43,8 @@ interface LoreDetails {
     threshold?: number
     selectedIds?: string[]
     carriedIds?: string[]
+    carryTurns?: number
+    carryAges?: Record<string, number>
 }
 
 export interface LoreRun extends LoreDetails {
@@ -68,17 +72,28 @@ export interface Stats extends LoreDetails, Calls {
 }
 export const recentLore = writable(new Map<string, Stats>())
 
-// Re-reading the actual preceding reply also handles retries and rewinding a chat.
-export function previousLore(messages: Message[], continuing = false) {
-    for (let i = messages.length - (continuing ? 2 : 1); i >= 0; i--) {
+export function carryDuration(options: LoreOptions) {
+    const turns = options.carryTurns ?? (options.carryOneTurn ? 1 : 0)
+    return turns === 1 || turns === 2 || turns === 3 ? turns : 0
+}
+
+// Read only the active swipes, newest first. Empty completed replies still
+// age older hits; aborted attempts, comments and user messages do not.
+export function previousLore(messages: Message[], turns: number, continuing = false) {
+    const ages = new Map<string, number>()
+    let age = 0
+    for (let i = messages.length - (continuing ? 2 : 1); i >= 0 && age < turns; i--) {
         const message = messages[i]
         if (message.disabled === 'allBefore') break
         if (message.disabled || message.isComment || message.role !== 'char') continue
         const keys = message.loreCarry?.[message.swipeId ?? 0]
         if (keys === 'incomplete') continue
-        return new Set(Array.isArray(keys) ? keys : [])
+        age++
+        if (Array.isArray(keys)) {
+            for (const key of keys) if (!ages.has(key)) ages.set(key, age)
+        }
     }
-    return new Set<string>()
+    return ages
 }
 
 export function recordLore(messages: Message[], generationId: string, fresh: string[]) {
@@ -181,6 +196,7 @@ export async function prepareLore(
     const useRouter = options.jev && options.decisionProvider === 'openrouter'
     const vertex = options.jev && options.decisionProvider === 'vertex'
     const details: LoreDetails = {
+        carryTurns: carryDuration(options),
         vertex,
         openRouterModel: useRouter ? options.openRouterModel ?? freeDecider : undefined,
         rows: catalog.map(({ id, title }) => ({ id, title })),
@@ -188,7 +204,7 @@ export async function prepareLore(
     }
     // l0/l1/... are request-local. Hash the unrendered source so a reorder
     // or changing CBS variables won't select a different entry next turn.
-    const carryKeys = options.carryOneTurn ? Object.fromEntries(catalog.map(({ id }) => {
+    const carryKeys = details.carryTurns ? Object.fromEntries(catalog.map(({ id }) => {
         const e = entries[Number(id.slice(1))]
         return [id, hash64(JSON.stringify([e.id, e.comment, e.key, e.content]))]
     })) : undefined
