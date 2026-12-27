@@ -10,7 +10,7 @@ export function countUtf8Bytes(text: string): number {
 }
 
 export function getEmbeddingTokenCounter(model: HypaModel | "voyage-4-large", customModelName?: string): EmbeddingTokenCounter {
-    if (model === "voyageContext3" || model === "voyageContext4" || (model === "custom" && customModelName?.trim().toLowerCase().startsWith("voyage-"))) {
+    if (model === "voyage-4-large" || model === "voyageContext3" || model === "voyageContext4" || (model === "custom" && customModelName?.trim().toLowerCase().startsWith("voyage-"))) {
         return countVoyageTokens;
     }
     return countUtf8Bytes;

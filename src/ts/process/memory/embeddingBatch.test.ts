@@ -34,7 +34,8 @@ describe("batchByTokenBudget", () => {
 });
 
 describe("getEmbeddingTokenCounter", () => {
-    it.each<[HypaModel, string | undefined]>([
+    it.each<[HypaModel | "voyage-4-large", string | undefined]>([
+        ["voyage-4-large", undefined],
         ["voyageContext4", undefined],
         ["voyageContext3", undefined],
         ["custom", "voyage-3-large"],

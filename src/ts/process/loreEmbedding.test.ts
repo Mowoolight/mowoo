@@ -138,9 +138,10 @@ it('keeps Hypa on its configured context provider with a separate document cache
 
 it('splits long documents across batches and rejects incomplete responses before caching', async () => {
     const q = embeddingQueries([user('서기')], {})
-    const large = catalog.map(item => ({ ...item, text: '가'.repeat(20000) }))
+    // The test counter counts one token per character. Five documents fit 110K tokens, but exceed 110K UTF-8 bytes.
+    const large = Array.from({ length: 6 }, (_, i) => ({ id: 'long' + i, title: '문서' + i, text: '가'.repeat(20000) }))
     await rankByEmbedding(large, q, true, signal())
-    expect(api.mock.calls.map(([, arg]) => arg.body.input.length)).toEqual([1, 1, 1])
+    expect(api.mock.calls.map(([, arg]) => arg.body.input.length)).toEqual([5, 1, 1])
     api.mockResolvedValueOnce({ ok: true, data: { data: [{ index: 0, embedding: [1, 0] }] } })
     await expect(rankByEmbedding(catalog, q, true, signal())).rejects.toThrow()
     expect((await rankByEmbedding(catalog, q, true, signal())).report.fresh).toBe(2)
