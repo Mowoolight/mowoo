@@ -1,6 +1,7 @@
 import { globalFetch } from "src/ts/globalApi.svelte";
 import { getDatabase } from "src/ts/storage/database.svelte";
 import { contextHash, type VectorArray } from "./hypamemory";
+import { getEmbeddingTokenCounter, MAX_EMBEDDING_TOKENS_PER_REQUEST } from "./embeddingBatch";
 
 export interface ContextualEmbeddingProvider {
   readonly modelId: string;
@@ -27,15 +28,11 @@ export function getContextProvider(model: string): ContextualEmbeddingProvider |
 const VOYAGE_API_URL = "https://api.voyageai.com/v1/contextualizedembeddings";
 const MAX_CHUNKS_PER_REQUEST = 16000;
 const MAX_INPUTS_PER_REQUEST = 1000;
-// Ported from the previous 1.8.1 customization. CJK/multilingual text can
-// approach one token per character, so keep requests near 80K estimated
-// tokens and comfortably below Voyage's 120K-token submitted-batch limit.
-const MAX_CHARS_PER_REQUEST = 80000 * 1.5;
 
 class VoyageContextProvider implements ContextualEmbeddingProvider {
   constructor(
     readonly modelId: string,
-    private readonly cacheKey: string
+    private readonly cacheKey: 'voyageContext3' | 'voyageContext4'
   ) {}
 
   private getApiKey(): string {
@@ -49,7 +46,12 @@ class VoyageContextProvider implements ContextualEmbeddingProvider {
 
   async embedDocumentGroups(groups: string[][], signal?: AbortSignal): Promise<VectorArray[][]> {
     const apiKey = this.getApiKey();
-    const batches = this.batchGroups(groups);
+    const countTokens = getEmbeddingTokenCounter(this.cacheKey);
+    const tokenCounts = await Promise.all(groups.map(async group => {
+      const counts = await Promise.all(group.map(text => countTokens(text)));
+      return counts.reduce((sum, count) => sum + count, 0);
+    }));
+    const batches = this.batchGroups(groups, tokenCounts);
     const allResults: VectorArray[][] = new Array(groups.length);
 
     let groupOffset = 0;
@@ -119,28 +121,28 @@ class VoyageContextProvider implements ContextualEmbeddingProvider {
     return `|${this.cacheKey}${ctxPart}`;
   }
 
-  private batchGroups(groups: string[][]): string[][][] {
+  private batchGroups(groups: string[][], tokenCounts: number[]): string[][][] {
     const batches: string[][][] = [];
     let currentBatch: string[][] = [];
     let currentChunkCount = 0;
-    let currentCharCount = 0;
+    let currentTokenCount = 0;
 
-    for (const group of groups) {
-      const groupCharCount = group.reduce((sum, text) => sum + text.length, 0);
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
       if (
         currentBatch.length > 0 &&
         (currentBatch.length + 1 > MAX_INPUTS_PER_REQUEST ||
          currentChunkCount + group.length > MAX_CHUNKS_PER_REQUEST ||
-         currentCharCount + groupCharCount > MAX_CHARS_PER_REQUEST)
+         currentTokenCount + tokenCounts[i] > MAX_EMBEDDING_TOKENS_PER_REQUEST)
       ) {
         batches.push(currentBatch);
         currentBatch = [];
         currentChunkCount = 0;
-        currentCharCount = 0;
+        currentTokenCount = 0;
       }
       currentBatch.push(group);
       currentChunkCount += group.length;
-      currentCharCount += groupCharCount;
+      currentTokenCount += tokenCounts[i];
     }
 
     if (currentBatch.length > 0) {

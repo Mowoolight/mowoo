@@ -6,6 +6,7 @@ import { globalFetch } from "src/ts/globalApi.svelte";
 import { getDatabase } from "src/ts/storage/database.svelte";
 import { appendLastPath } from "src/ts/util";
 import { isMobile } from "src/ts/platform";
+import { batchByTokenBudget, getEmbeddingTokenCounter } from "./embeddingBatch";
 
 export interface HypaProcessorV2Options {
   model?: HypaModel | "voyage-4-large";
@@ -216,10 +217,6 @@ export class HypaProcessorV2<TMetadata> {
       `Optimal chunk size for ${this.options.model}: ${chunkSize}`
     );
 
-    const chunks = this.options.model === "voyage-4-large"
-      ? this.voyageBatches(toEmbed, chunkSize)
-      : this.chunkArray(toEmbed, chunkSize);
-
     if (ctxProvider && saveToMemory) {
       const metadataGroups = new Map<TMetadata, EmbeddingText<TMetadata>[]>();
       for (const item of toEmbed) {
@@ -264,6 +261,7 @@ export class HypaProcessorV2<TMetadata> {
       await bulkSetPersistedHypaVectors(vectorsToPersist);
     } else if (this.isLocalModel()) {
       // Local model: Sequential processing
+      const chunks = this.chunkArray(toEmbed, chunkSize);
       for (let i = 0; i < chunks.length; i++) {
         this.options.signal?.throwIfAborted();
         // Progress callback
@@ -300,6 +298,9 @@ export class HypaProcessorV2<TMetadata> {
       }
     } else {
       // API model: Parallel processing
+      const countTokens = getEmbeddingTokenCounter(this.options.model, getDatabase().hypaCustomSettings?.model);
+      const counts = await Promise.all(toEmbed.map(item => countTokens(item.content)));
+      const chunks = batchByTokenBudget(toEmbed, counts, 50);
       const embeddingTasks = chunks.map((chunk) => {
         const contents = chunk.map((item) => item.content);
 
@@ -414,27 +415,6 @@ export class HypaProcessorV2<TMetadata> {
 
   private isLocalModel(): boolean {
     return Object.keys(localModels.models).includes(this.options.model);
-  }
-
-  // Keep mixed-language batches below Voyage's 120K token limit using a
-  // conservative UTF-8 byte budget. A long individual input stays intact.
-  private voyageBatches(items: EmbeddingText<TMetadata>[], maxItems: number) {
-    const encoder = new TextEncoder();
-    const batches: EmbeddingText<TMetadata>[][] = [];
-    let batch: EmbeddingText<TMetadata>[] = [];
-    let bytes = 0;
-    for (const item of items) {
-      const size = encoder.encode(item.content).length;
-      if (batch.length && (batch.length >= maxItems || bytes + size > 110_000)) {
-        batches.push(batch);
-        batch = [];
-        bytes = 0;
-      }
-      batch.push(item);
-      bytes += size;
-    }
-    if (batch.length) batches.push(batch);
-    return batches;
   }
 
   private chunkArray<T>(array: T[], size: number): T[][] {

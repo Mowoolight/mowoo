@@ -104,6 +104,21 @@ function getScriptCache(hash:string){
 
 export function resetScriptCache(){
     processScriptCache = new Map()
+    bestMatchCache.clear()
+}
+
+const MAX_SCRIPT_CBS_PASSES = 5
+
+function parseScriptCBS(text: string, chatID: number, cbsConditions: CbsConditions): string {
+    let current = text
+    for (let pass = 0; pass < MAX_SCRIPT_CBS_PASSES; pass++) {
+        const next = risuChatParser(current, { chatID, cbsConditions })
+        if (next === current || (!next.includes('{') && !next.includes('<'))) {
+            return next
+        }
+        current = next
+    }
+    return current
 }
 
 export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}){
@@ -159,14 +174,16 @@ async function applyRegexScripts(char: character | simpleCharacterArgument, data
         data,
         ...scripts.filter((script) => script.type === mode).flatMap((script) => [script.in, script.out]),
     ])
-    data = risuChatParser(data, { chatID: chatID, cbsConditions })
-    const hash = preview ? null : generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
+    data = parseScriptCBS(data, chatID, cbsConditions)
+    // Identical text can resolve to different assets in each character.
+    const assetScope = db.dynamicAssets ? char.chaId + ':' + !!db.dynamicAssetsEditDisplay : ''
+    const hash = preview ? null : assetScope + '|||' + generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
     const cached = preview ? undefined : getScriptCache(hash)
     if(cached){
         return {data: cached, emoChanged: false}
     }
     
-    if(scripts.length === 0){
+    if(scripts.length === 0 && !db.dynamicAssets){
         if (!preview) cacheScript(hash, data)
         return {data, emoChanged}
     }
@@ -238,12 +255,16 @@ async function applyRegexScripts(char: character | simpleCharacterArgument, data
                             const selchar = db.characters[get(selectedCharID)]
                             selchar.chats[selchar.chatPage].message[chatID].data = data
                         }
-                        data = data.replace(reg, "")
+                        const replaced = data.replace(reg, "")
+                        if(replaced !== data){
+                            data = parseScriptCBS(replaced, chatID, cbsConditions)
+                        }
                     }
                     else if(
                         outScript.startsWith('@@move_top') || outScript.startsWith('@@move_bottom') ||
                         pscript.actions.includes('move_top') || pscript.actions.includes('move_bottom')
                     ){
+                        const beforeMove = data
                         const isGlobal = flag.includes('g')
                         const matchAll = isGlobal ? data.matchAll(reg) : [data.match(reg)]
                         data = data.replace(reg, "")
@@ -274,14 +295,16 @@ async function applyRegexScripts(char: character | simpleCharacterArgument, data
                                 }
                             }
                         }
-                        data = risuChatParser(data, { chatID: chatID, cbsConditions })
+                        if(data !== beforeMove) data = parseScriptCBS(data, chatID, cbsConditions)
                     }
                     else{
-                        data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions })
+                        const replaced = data.replace(reg, outScript)
+                        if(replaced !== data) data = parseScriptCBS(replaced, chatID, cbsConditions)
                     }
                 }
                 else{
                     if((outScript.startsWith('@@repeat_back') || pscript.actions.includes('repeat_back'))  && chatID !== -1){
+                        const beforeRepeat = data
                         const v = outScript.split(' ', 2)[1]
                         const selchar = db.characters[get(selectedCharID)]
                         const chat = selchar.chats[selchar.chatPage]
@@ -315,12 +338,19 @@ async function applyRegexScripts(char: character | simpleCharacterArgument, data
                                     break
                             }
 
-                        }                        
+                        }
+                        if(data !== beforeRepeat){
+                            data = parseScriptCBS(data, chatID, cbsConditions)
+                        }
                     }
                 }
             }
             else{
-                data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions })
+                const replaced = data.replace(reg, outScript)
+                //only re-run the CBS parser when the script actually changed the text
+                if(replaced !== data){
+                    data = parseScriptCBS(replaced, chatID, cbsConditions)
+                }
             }
         }
     }
@@ -375,7 +405,7 @@ async function applyRegexScripts(char: character | simpleCharacterArgument, data
     
 
     if (preview) return { data, emoChanged }
-    if(db.dynamicAssets && (char.type === 'simple' || char.type === 'character')
+    if(db.dynamicAssets && data.search(assetRegex) !== -1 && (char.type === 'simple' || char.type === 'character')
         && ((char.additionalAssets?.length ?? 0) > 0 || !!char.additionalAssetManifest)){
         if((!db.dynamicAssetsEditDisplay && mode === 'editdisplay')
             || mode === 'editinput' || mode === 'editprocess'){

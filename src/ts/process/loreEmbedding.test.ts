@@ -16,6 +16,7 @@ vi.mock('../storage/persistentKv', () => ({
     readPersistentJsonMany: async () => disk,
     bulkWritePersistentJson: async (rows: any[]) => rows.forEach(r => disk.set(r.key, r.value))
 }))
+vi.mock('../tokenizer', () => ({ countVoyageTokens: (text: string) => text.length }))
 vi.mock('./transformers', () => ({}))
 vi.mock('../platform', () => ({ isMobile: false }))
 vi.mock('../util', () => ({}))
