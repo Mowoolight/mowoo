@@ -1,4 +1,4 @@
-import { getPromptTokenBreakdown, matchSourcesAfterEdit } from "./tokenBreakdown";
+import { getPromptTokenReport, matchSourcesAfterEdit } from "./tokenBreakdown";
 import { firstReplyText, generationFinish } from "./request/generationFinish";
 import { replaceThoughtBlocks } from "../parser/thoughts";
 import { get } from "svelte/store";
@@ -1602,6 +1602,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     //token rechecking
     let inputTokens = 0
     const chatTokenCounts:number[] = []
+    const messageRoles = formated.map(chat => chat.role)
 
     for(const chat of formated){
         const chatTokens = await tokenizer.tokenizeChat(chat)
@@ -1645,7 +1646,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         inputTokens: inputTokens,
         outputTokens: outputTokens,
         maxContext: maxContextTokens,
-        tokenBreakdown: await getPromptTokenBreakdown(formatedSources, chatTokenCounts, text => tokenizer.countText(text)),
+        ...await getPromptTokenReport(formatedSources, chatTokenCounts, messageRoles, text => tokenizer.countText(text)),
         stageTiming: {
             stage1: stageTimings.stage1Duration,
             stage2: stageTimings.stage2Duration,

@@ -2449,6 +2449,7 @@ export interface MessageGenerationInfo{
     outputTokens?: number
     maxContext?: number
     tokenBreakdown?: PromptTokenBreakdown
+    tokenDetails?: TokenDetail[]
     stageTiming?: {
         stage1?: number
         stage2?: number
@@ -2457,7 +2458,15 @@ export interface MessageGenerationInfo{
     }
 }
 
-export type PromptTokenSource = 'prompt'|'description'|'persona'|'authorNote'|'lorebook'|'memory'|'chat'|'postEverything'|'other'
+export type PromptTokenSource = 'prompt'|'description'|'persona'|'authorNote'|'lorebook'|'memory'|'chat'|'postEverything'|'script'|'other'
+
+export interface TokenDetail {
+    message: number
+    role: string
+    source: 'script' | 'other'
+    reason: 'edited' | 'inserted' | 'unmatched' | 'unknown'
+    tokens: number
+}
 
 // Input tokens per prompt block. Zero entries are omitted to keep chat saves small.
 export type PromptTokenBreakdown = Partial<Record<PromptTokenSource, number>>

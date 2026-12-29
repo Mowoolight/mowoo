@@ -5,7 +5,7 @@ vi.mock('../tokenizer', () => ({
     tokenize: vi.fn(async (text: string) => text.length),
 }));
 
-import { getPromptTokenBreakdown, matchSourcesAfterEdit } from './tokenBreakdown';
+import { getPromptTokenReport, getPromptTokenBreakdown, matchSourcesAfterEdit } from './tokenBreakdown';
 import { tokenize } from '../tokenizer';
 
 const sum = (breakdown: Record<string, number>) => Object.values(breakdown).reduce((a, b) => a + b, 0);
@@ -88,7 +88,7 @@ describe('matchSourcesAfterEdit', () => {
 
     it('keeps sources when a message is inserted at the front', () => {
         const result = matchSourcesAfterEdit(before, sources, [{ role: 'system', content: 'injected' }, ...before]);
-        expect(sourceNames(result)).toEqual([['other'], ['prompt'], ['lorebook'], ['chat']]);
+        expect(sourceNames(result)).toEqual([['script'], ['prompt'], ['lorebook'], ['chat']]);
     });
 
     it('follows removed and reordered messages', () => {
@@ -96,17 +96,72 @@ describe('matchSourcesAfterEdit', () => {
         expect(sourceNames(result)).toEqual([['chat'], ['prompt']]);
     });
 
-    it('counts rewritten messages as other instead of guessing', () => {
+    it('tracks wrapped messages after reordering', () => {
         const result = matchSourcesAfterEdit(before, sources, [
             { role: 'system', content: 'lore!' },
             { role: 'system', content: 'main!' },
             before[2],
         ]);
-        expect(sourceNames(result)).toEqual([['other'], ['other'], ['chat']]);
+        expect(sourceNames(result)).toEqual([['lorebook', 'script'], ['prompt', 'script'], ['chat']]);
     });
 
     it('matches duplicated content once per original message', () => {
         const result = matchSourcesAfterEdit([before[2]], [sources[2]], [before[2], before[2]]);
-        expect(sourceNames(result)).toEqual([['chat'], ['other']]);
+        expect(sourceNames(result)).toEqual([['chat'], ['script']]);
     });
+
+    it('keeps original blocks and accounts for wrapper tags only once', async () => {
+        const messages = [{role: 'system', content: 'abcd\n\n한국어'}]
+        const result = matchSourcesAfterEdit(messages, [[
+            {source: 'memory', content: 'abcd'}, {source: 'lorebook', content: '한국어'}
+        ]], [{role: 'system', content: '<x>abcd\n\n한국어</x>'}])
+        const report = await getPromptTokenReport(result, [14], ['system'])
+        expect(report.tokenBreakdown).toEqual({memory: 4, lorebook: 3, script: 7})
+        expect(report.tokenDetails).toEqual([{message: 1, role: 'system', source: 'script', reason: 'edited', tokens: 7}])
+    })
+
+    it('keeps chat text through an internal edit and a deletion', async () => {
+        const original = '오늘은 학교에 가는 날입니다.'
+        const msg = {role: 'user', content: original}
+        for (const text of [original.replace('학교', '우리 학교'), original.replace('학교에 ', '')]) {
+            const parts = matchSourcesAfterEdit([msg], [[{source: 'chat', content: original}]], [{...msg, content: text}])
+            const { tokenBreakdown } = await getPromptTokenReport(parts, [100], ['user'])
+            expect(tokenBreakdown.chat).toBeGreaterThan(70)
+            expect(!!tokenBreakdown.script).toBe(text.includes('우리'))
+            expect(sum(tokenBreakdown)).toBe(100)
+        }
+    })
+
+    it('separates new messages from untraceable replacements, with no prompt text in metadata', async () => {
+        const replaced = matchSourcesAfterEdit(before, sources, [before[0], before[1], {role:'user', content:'비밀'}])
+        const report = await getPromptTokenReport(replaced, [0, 10, 15], ['system','system','user'])
+        expect(report.tokenDetails).toEqual([{message: 2, role: 'user', source: 'other', reason: 'unmatched', tokens: 15}])
+        expect(report.tokenBreakdown).toEqual({lorebook: 10, other: 15})
+        const inserted = matchSourcesAfterEdit([], [], [before[0]])
+        expect((await getPromptTokenReport(inserted, [12], ['system'])).tokenDetails[0].reason).toBe('inserted')
+    })
+
+    it('preserves a long chat with multiple small edits', async () => {
+        const text = '유우카와 노아의 대화입니다. '.repeat(1000)
+        const parts = matchSourcesAfterEdit([{role:'user', content:text.trim()}], [[{source:'chat',content:text}]],
+            [{role:'user', content:'<tag>' + text.trim().replace('노아', '노아님') + '</tag>'}])
+        const report = await getPromptTokenReport(parts, [45644], ['user'])
+        expect(report.tokenBreakdown.chat).toBeGreaterThan(45000)
+        expect(sum(report.tokenBreakdown)).toBe(45644)
+        expect(report.tokenDetails[0].tokens).toBe(report.tokenBreakdown.script)
+    })
+
+    it('keeps ambiguous rewrites in Other and excludes deleted messages from details', async () => {
+        const result = matchSourcesAfterEdit(before, sources, [{role: 'system', content: 'completely new'}])
+        expect(sourceNames(result)).toEqual([['other']])
+        expect(await getPromptTokenReport(result, [0], ['system'])).toEqual({tokenBreakdown: {}})
+    })
+
+    it('keeps a large untouched span during a replacement and accounts for only the new text', async () => {
+        const prefix = '한국어'.repeat(1000)
+        const msg = {role: 'user', content: prefix + 'old'}
+        const result = matchSourcesAfterEdit([msg], [[{source:'chat', content: msg.content}]],
+            [{role:'user', content:prefix + '추가'.repeat(100)}])
+        expect(await getPromptTokenBreakdown(result, [3200])).toEqual({chat: 3000, script: 200})
+    })
 });

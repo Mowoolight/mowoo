@@ -84,8 +84,9 @@
             })
         })
     }
+    import TokenDetails from './TokenDetails.svelte'
     let tokenBreakdownOpen = $state(false)
-    const tokenBreakdownSources:PromptTokenSource[] = ['prompt', 'description', 'persona', 'lorebook', 'authorNote', 'memory', 'chat', 'postEverything', 'other']
+    const tokenBreakdownSources:PromptTokenSource[] = ['prompt', 'description', 'persona', 'lorebook', 'authorNote', 'memory', 'chat', 'postEverything', 'script', 'other']
 
     function getTokenSourceLabel(source:PromptTokenSource){
         switch(source){
@@ -97,6 +98,7 @@
             case 'memory': return language.formating.memory
             case 'chat': return language.Chat
             case 'postEverything': return language.formating.postEverything
+            case 'script': return language.tokenBreakdownScript
             case 'other': return language.tokenBreakdownOther
         }
     }
@@ -338,8 +340,14 @@
                         {#if tokenBreakdownOpen && $alertGenerationInfoStore.genInfo.tokenBreakdown}
                             {#each tokenBreakdownSources as source}
                                 {#if $alertGenerationInfoStore.genInfo.tokenBreakdown[source]}
-                                    <span class="pl-4 text-sm text-textcolor2">{getTokenSourceLabel(source)}</span>
-                                    <span class="text-sm text-textcolor2 justify-self-end">{$alertGenerationInfoStore.genInfo.tokenBreakdown[source]} {language.tokens}</span>
+                                    {#if source === 'other' || source === 'script'}
+                                        <TokenDetails {source} label={getTokenSourceLabel(source)}
+                                            tokens={$alertGenerationInfoStore.genInfo.tokenBreakdown[source]}
+                                            details={$alertGenerationInfoStore.genInfo.tokenDetails} />
+                                    {:else}
+                                        <span class="pl-4 text-sm text-textcolor2">{getTokenSourceLabel(source)}</span>
+                                        <span class="text-sm text-textcolor2 justify-self-end">{$alertGenerationInfoStore.genInfo.tokenBreakdown[source]} {language.tokens}</span>
+                                    {/if}
                                 {/if}
                             {/each}
                         {/if}
